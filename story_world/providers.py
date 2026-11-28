@@ -892,6 +892,8 @@ def _chat_once(p: dict, model: str, messages: list, json_mode: bool, max_tokens:
         try:
             return send(body)
         except _BudgetUsedUp as exc:
+            if p.get("lokal_rolle"):
+                raise  # eigene lokale KI: abgeschnitten heißt Kontext voll – das löst _guarded_chat (Kontext vergrößern)
             budget_key = "max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"
             if raised or int(body.get(budget_key, 0)) >= 64000:
                 raise ProviderError(str(exc))
@@ -972,32 +974,68 @@ def complete(messages: list, task: str = "standard", json_mode: bool = True, max
     raise ProviderError("Alle Modelle der Aufgabe sind fehlgeschlagen:\n" + "\n".join(errors))
 
 
+def _local_kind(exc: Exception) -> str:
+    text = str(exc).lower()
+    if isinstance(exc, _BudgetUsedUp) or "exceeds the available context" in text or "context size" in text:
+        return "kontext_zu_klein"
+    if isinstance(exc, _Looping):
+        return "schleife"
+    if "startet nicht" in text or "beendet" in text:
+        return "start"
+    return "sonstiges"
+
+
 def _guarded_chat(provider: dict, model: str, messages: list, json_mode: bool, max_tokens: int, temperature: float,
                   timeout: int, on_chunk=None, log=None) -> str:
-    """Mitgelieferte lokale KI: vorher starten (Modell laden), bei Fehler oder Endlosschleife einmal neu laden und mit
-    Wiederholungsstrafe erneut fragen. Alle anderen Anbieter: direkt."""
+    """Mitgelieferte lokale KI: Kontextfenster vorab passend zum Auftrag wählen (on the fly), dann fragen.
+    Scheitert der Aufruf, sucht der Fehler-Lösungs-Speicher (loesungen.py) bekannte Lösungen – nach bisheriger
+    Erfolgsquote geordnet – und bewertet jeden Versuch. Alle anderen Anbieter: direkt."""
     rolle = provider.get("lokal_rolle")
     if not rolle:
         return _chat_once(provider, model, messages, json_mode, max_tokens, temperature, timeout, on_chunk, log)
-    from . import lokalki
-    for attempt in (1, 2):
+    from . import loesungen, lokalki
+    reserve = max(4096, min(int(max_tokens or 8000), 16384))
+    prompt = lokalki.token_schaetzung(messages)
+
+    def ask() -> str:
         try:
-            address = lokalki.bereit(rolle) if attempt == 1 else lokalki.neu_laden(rolle)
+            if lokalki.kontext_sicherstellen(rolle, prompt + reserve) and log:
+                log(f"Kontextfenster on the fly auf {lokalki.kontext(rolle):,} Token vergrößert".replace(",", "."), "info")
+            address = lokalki.bereit(rolle)
         except lokalki.LokalError as exc:
             raise ProviderError(f"Lokale KI startet nicht: {exc}")
-        local = dict(provider, base_url=address)
-        try:
-            return _chat_once(local, model, messages, json_mode, max_tokens, temperature, timeout, on_chunk, log)
-        except ProviderError as exc:
-            if attempt == 2:
-                raise
-            if isinstance(exc, _Looping):
-                key = (local.get("base_url"), model)
-                _ADAPT.setdefault(key, set()).add("gegen_schleife")
-                _learn("adapt", key)
-            if log:
-                log(f"{exc} – Modell wird neu geladen, zweiter Versuch", "warnung")
-    raise ProviderError("Lokale KI: kein Ergebnis.")
+        room = max(1024, lokalki.kontext(rolle) - prompt - 256)  # Antwort darf das Fenster nicht sprengen
+        return _chat_once(dict(provider, base_url=address), model, messages, json_mode, min(int(max_tokens or room), room),
+                          temperature, timeout, on_chunk, log)
+
+    try:
+        return ask()
+    except ProviderError as exc:
+        kind = _local_kind(exc)
+        first = exc
+
+    def grow() -> str:
+        nonlocal prompt
+        prompt = int(max(prompt, lokalki.kontext(rolle) - reserve // 2) * 1.5)  # Schätzung war zu knapp
+        return ask()
+
+    def reload() -> str:
+        lokalki.stoppen(rolle)
+        return ask()
+
+    def anti_loop() -> str:
+        key = (provider.get("base_url"), model)
+        _ADAPT.setdefault(key, set()).add("gegen_schleife")
+        _learn("adapt", key)
+        return reload()
+
+    options = {"kontext_zu_klein": [("kontext_vergroessern", grow), ("neu_laden", reload)],
+               "schleife": [("wiederholungsstrafe_und_neu_laden", anti_loop), ("neu_laden", reload)],
+               "start": [("neu_laden", reload)]}.get(kind, [("neu_laden", reload)])
+    try:
+        return loesungen.behandeln("lokalki", kind, options, schluessel=model, beispiel=str(first), log=log)
+    except loesungen.AlleGescheitert as exc:
+        raise ProviderError(str(exc.last or first))
 
 
 def test_chain(task: str) -> dict:

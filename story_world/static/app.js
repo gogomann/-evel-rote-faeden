@@ -2038,7 +2038,17 @@ SUB.lokal = async (el) => {
       <div class="row" style="flex-wrap:nowrap"><textarea id="lk-chat-in" rows="2" placeholder="Frage an das lokale Modell …"></textarea>
         <button class="primary" id="lk-chat-send">Senden</button><button class="ghost" id="lk-chat-neu">Neu</button></div>
       <div class="small muted">Der Chat läuft nur auf diesem Rechner. Das erste Senden lädt das Modell (einige Sekunden).</div></div>
+    <div class="card stack"><h3 style="margin:0">Fehler &amp; Lösungen</h3><div id="lk-fehler" class="small muted">lade …</div>
+      <div class="small muted">Jeder Fehler der lokalen KI wird mit Häufigkeit gesichert; bekannte Lösungen laufen nach ihrer Erfolgsquote, jeder Versuch wird bewertet.</div></div>
     ${st.log ? `<details><summary class="muted small">Letzte Meldungen des Servers</summary><code class="small">${esc(st.log)}</code></details>` : ""}`;
+  api("/api/fehlerloesungen").then((f) => {
+    const box = $("#lk-fehler");
+    if (!box) return;
+    box.innerHTML = f.fehlerbilder.length ? `<table><tr><th>Fehler</th><th>Modell</th><th>Anzahl</th><th>zuletzt</th><th>Lösungen (Erfolg)</th></tr>
+      ${f.fehlerbilder.map((b) => `<tr><td>${esc(b.bereich)} · ${esc(b.art)}</td><td>${esc(b.schluessel)}</td><td>${b.anzahl}</td><td>${esc(b.zuletzt)}</td>
+        <td>${b.loesungen.map((l) => `${esc(l.loesung)}: ${l.erfolge}/${l.versuche}${l.quote != null ? " (" + l.quote + " %)" : ""}`).join("<br>") || "–"}</td></tr>`).join("")}</table>`
+      : "Noch keine Fehler gesichert.";
+  }).catch(() => {});
   $("#lk-nur").onchange = () => guard(async () => { await api("/api/settings/nur-lokal", { method: "PUT", body: { an: $("#lk-nur").checked } }); toast($("#lk-nur").checked ? "Nur lokal ist an." : "Nur lokal ist aus.", "ok"); });
   const job = (path) => guard(async () => { await api(path, { method: "POST", body: {} }); toast("Gestartet – Fortschritt oben bei den Aufträgen."); pollJobs(); watch(); });
   const watch = () => { clearTimeout(lokalTimer); lokalTimer = setTimeout(() => { if (S.view === "einstellungen" && S.sub === "lokal") render(); }, 4000); };

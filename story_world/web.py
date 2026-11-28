@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import austausch, audio, chatgpt, fehlerspeicher, libra, lokalki, programme, regie, tts, daily, vorlage, episodes, genres, profiles, llm, textimport, news, timeline, migrations, providers, pruefstand, quality, runs, service, status, stilprofil, stimmen, szenarien, update, vergleich, worlds
+from . import austausch, audio, chatgpt, fehlerspeicher, libra, loesungen, lokalki, programme, regie, tts, daily, vorlage, episodes, genres, profiles, llm, textimport, news, timeline, migrations, providers, pruefstand, quality, runs, service, status, stilprofil, stimmen, szenarien, update, vergleich, worlds
 
 STATIC = Path(__file__).with_name("static")
 FAVICON = STATIC / "favicon"
@@ -1587,6 +1587,11 @@ def post_lokalki_catalog(req, body):
 @route("PUT", "/api/settings/nur-lokal")
 def put_only_local(req, body):
     return {"nur_lokal": providers.set_only_local(bool(body.get("an")))}
+
+
+@route("GET", "/api/fehlerloesungen")
+def get_error_solutions(req, body):
+    return {"fehlerbilder": loesungen.uebersicht()}
 
 
 @route("GET", "/api/zusatzprogramme")

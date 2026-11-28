@@ -444,9 +444,45 @@ def _kontext(rolle: str, m: dict) -> int:
     return int((_load().get("kontext") or {}).get(rolle) or m.get("kontext") or 16384)
 
 
+KONTEXT_MAX = 65536  # Obergrenze ohne Eintrag „kontext_max“ im Katalog (Speicher!)
+
+
+def token_schaetzung(messages: list) -> int:
+    """Grobe Tokenzahl eines Prompts (Deutsch/JSON ≈ 3 Zeichen je Token, eher zu hoch als zu niedrig)."""
+    return int(sum(len(str(m.get("content") or "")) for m in messages) / 3.0) + 64 * len(messages)
+
+
+def kontext(rolle: str) -> int:
+    mid = rollen().get(rolle)
+    return _kontext(rolle, modell(mid)) if mid else 16384
+
+
+def kontext_sicherstellen(rolle: str, benoetigt: int) -> bool:
+    """Reicht das Kontextfenster der Rolle für Prompt + Antwort? Sonst on the fly vergrößern (auf volle 4096,
+    höchstens kontext_max des Modells) und gemerkt neu laden. True = Kontext wurde vergrößert."""
+    mid = rollen().get(rolle)
+    if not mid:
+        return False
+    m = modell(mid)
+    current = _kontext(rolle, m)
+    if benoetigt <= current:
+        return False
+    limit = int(m.get("kontext_max") or KONTEXT_MAX)
+    if current >= limit:
+        raise LokalError(f"Der Auftrag braucht etwa {benoetigt:,} Token, {m['name']} kann höchstens {limit:,} – "
+                         "Kontext „Kaskade“ wählen oder ein Modell mit größerem Kontext.".replace(",", "."))
+    new = min(limit, ((benoetigt + 4095) // 4096) * 4096)
+    kontexte = dict(_load().get("kontext") or {})
+    kontexte[rolle] = new
+    _save(kontext=kontexte)
+    stoppen(rolle)  # nächster Aufruf startet mit dem größeren Fenster
+    return True
+
+
 def _args(m: dict, rolle: str, port: int) -> list:
     args = [str(server_exe()), "-m", str(modell_pfad(m)), "--host", HOST, "--port", str(port),
-            "-c", str(_kontext(rolle, m)), "-ngl", "999", "--jinja"]
+            "-c", str(_kontext(rolle, m)), "-ngl", "999", "--jinja", "-np", "1",
+            "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"]  # ein Auftrag zur Zeit, Kontext-Speicher halbiert
     if not m.get("denken"):  # kein „Nachdenken“: die Antwort kommt sofort und ohne Gedankentext
         args += ["--reasoning", "off", "--reasoning-budget", "0"]
     return args + [str(a) for a in m.get("server_argumente") or []]
