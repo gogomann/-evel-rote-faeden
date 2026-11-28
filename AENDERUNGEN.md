@@ -3,6 +3,9 @@
 Jede Version hat einen Abschnitt `## X.Y.Z – Kurztitel`. Nach einem Update zeigt Evel • Rote Fäden die Abschnitte
 seit der zuletzt genutzten Version als Hinweis an (auch nach manuellem ZIP-Entpacken).
 
+## 0.8.2 – Lokale KI räumt nach einem Neustart auf
+- Fehler behoben: Nach einem Neustart von Story World (z. B. nach einem Update) lief ein zuvor gestartetes lokales Modell unbemerkt weiter – es belegte Arbeitsspeicher und seinen Port, das nächste Modell musste auf einen anderen Port ausweichen. Jetzt beendet Story World beim Start und vor jedem Modellstart solche übrig gebliebenen llama-server aus `zusatz/llm`.
+
 ## 0.8.1 – Lokale KI: eigener Port, kein Gedankentext
 - Fehler behoben: Beim Wechsel zwischen Funktions- und Textmodell meldete die lokale KI „llama-server hat sich beendet“ bzw. „Port 8091 ist belegt“. Jede Rolle sucht sich jetzt selbst einen freien Port (zuerst den bisherigen, sonst den nächsten freien ab 8090), merkt ihn und trägt ihn unter Einstellungen → KI-Anbieter („Lokal · …“) automatisch richtig ein. Der Port steht auf der Seite „Lokale KI“ bei jeder Rolle.
 - Beendet sich der Server beim Laden (z. B. weil der Speicher des vorigen Modells noch nicht frei war), startet er einmal von selbst neu.

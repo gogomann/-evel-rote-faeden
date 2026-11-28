@@ -1852,7 +1852,7 @@ def serve(port: int = 8765, open_browser: bool = True) -> None:
     threading.Thread(target=update.auto_check, daemon=True).start()
     threading.Thread(target=libra.sicherstellen, daemon=True).start()  # mitgelieferter TTS-Server, falls eingerichtet
     threading.Thread(target=lokalki.katalog_pruefen, daemon=True).start()  # Modellkatalog von GitHub (still)
-    threading.Thread(target=lokalki.eintragen, daemon=True).start()  # geladene lokale Modelle als Anbieter
+    threading.Thread(target=lambda: (lokalki.aufraeumen(), lokalki.eintragen()), daemon=True).start()  # Reste beenden, Anbieter eintragen
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

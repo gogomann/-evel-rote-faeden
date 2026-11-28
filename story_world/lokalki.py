@@ -380,6 +380,51 @@ def _beide_passen() -> bool:
     return ram is None or ram >= 2.2 * sum(sizes) + 4  # Modelle + Kontext + System
 
 
+def _fremde_server() -> list:
+    """Prozessnummern von llama-servern aus zusatz/llm, die nicht dieser Prozess gestartet hat (z. B. nach einem
+    Neustart von Story World übrig geblieben) – sie belegen sonst Arbeitsspeicher und Ports."""
+    own = {p.pid for p in _PROCS.values() if p.poll() is None}
+    pids = set()
+    if os.name == "nt":
+        pids = {int(x) for x in (_load().get("pids") or {}).values() if x}
+    else:
+        try:
+            out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        for line in out.splitlines():
+            pid, _, command = line.strip().partition(" ")
+            if str(BIN) in command and "llama-server" in command and pid.isdigit():
+                pids.add(int(pid))
+    return sorted(pids - own - {os.getpid()})
+
+
+def aufraeumen() -> int:
+    """Übrig gebliebene eigene llama-server beenden (beim Start von Story World und vor jedem Modellstart)."""
+    count = 0
+    for pid in _fremde_server():
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30)
+            else:
+                import signal
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(40):
+                    time.sleep(0.25)
+                    try:
+                        os.kill(pid, 0)
+                    except OSError:
+                        break
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            count += 1
+        except OSError:
+            pass
+    if count:
+        _save(laeuft={r: m for r, m in (_load().get("laeuft") or {}).items() if _alive(r)})
+    return count
+
+
 def starten(rolle: str) -> int:
     """Server der Rolle starten (falls nicht schon). Gibt den Port."""
     global _ATEXIT
@@ -392,6 +437,7 @@ def starten(rolle: str) -> int:
         if _alive(rolle) and _load().get("laeuft", {}).get(rolle) == mid:
             return port(rolle)
         stoppen(rolle)
+        aufraeumen()
         if not _beide_passen():
             for other in ROLLEN:
                 if other != rolle and stoppen(other):  # zu wenig Arbeitsspeicher für beide: nacheinander
@@ -405,7 +451,9 @@ def starten(rolle: str) -> int:
                                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         laeuft = dict(_load().get("laeuft") or {})
         laeuft[rolle] = mid
-        _save(laeuft=laeuft)
+        pids = dict(_load().get("pids") or {})
+        pids[rolle] = _PROCS[rolle].pid
+        _save(laeuft=laeuft, pids=pids)
         if not _ATEXIT:
             atexit.register(alle_stoppen)
             _ATEXIT = True
