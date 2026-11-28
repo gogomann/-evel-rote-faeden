@@ -3,6 +3,18 @@
 Jede Version hat einen Abschnitt `## X.Y.Z – Kurztitel`. Nach einem Update zeigt Evel • Rote Fäden die Abschnitte
 seit der zuletzt genutzten Version als Hinweis an (auch nach manuellem ZIP-Entpacken).
 
+## 0.8.0 – Lokale KI mitgeliefert und Seitenmenü
+> **Neu: KI ganz ohne Internet (optional)** – Einstellungen → Lokale KI → „Einrichten“ lädt einmalig das Programm llama.cpp (ca. 15–40 MB, von GitHub: ggml-org/llama.cpp), danach wählst du Modelle (je ca. 2,5–5 GB, von Hugging Face). Nichts wird ohne deinen Klick geladen.
+- Lokale KI (mitgeliefert, `zusatz/llm`): Programm und Modelle liegen im Programmordner – mit dem Ordner per ZIP auf einen anderen Rechner mitnehmbar. Updates ersetzen nie Programm oder Modelle; ein beiseitegelegtes Modell wandert nach `zusatz/llm/models/_old` (nichts wird gelöscht).
+  - Zwei Rollen: ein kleines, schnelles **Funktionsmodell** für Thema, Planer, Prüfer, Archivar, Bewerter, Regie, Weltenbau … und ein **Textmodell** (bis ca. 6 GB) für Autor und Lektor. Reicht der Arbeitsspeicher, laufen beide gleichzeitig, sonst nacheinander.
+  - Die Modelle starten beim ersten Aufruf von selbst, ohne endloses „Nachdenken“. Hängt ein Modell in einer Schleife oder stürzt ab, wird es einmal neu geladen und noch einmal gefragt.
+  - „Aufgaben lokal zuordnen“ trägt die lokalen Modelle unter „Modelle je Aufgabe“ als 1. Wahl ein; bisherige Modelle bleiben dahinter.
+  - Testchat auf der Seite: eigene Fragen direkt an das lokale Modell, mit Antwortzeit und Token pro Sekunde.
+  - Modellkatalog `modelle.json` (auf GitHub): Welche Modelle es gibt, mit Größe, Lizenz und Prüfsumme. Die App holt den Katalog beim Start; neue oder bessere Modelle erscheinen ohne Programm-Update. Zum Start: Qwen3 4B Instruct und Gemma 4 E2B (Funktion), Gemma 4 E4B (Text).
+- „Nur lokal“ (Einstellungen → Lokale KI): Kein Text verlässt deinen Rechner bzw. dein Heimnetz – auch nicht als Ausweichmodell. Erlaubt sind dann nur die mitgelieferte KI und Anbieter mit Adresse auf diesem Rechner oder im eigenen Netz (z. B. LM Studio, Ollama). Fehlt für eine Aufgabe ein lokales Modell, bricht der Lauf mit einem klaren Hinweis ab.
+- Neue Seite Einstellungen → Zusatzprogramme: alles, was Story World außer Python nutzt (ffmpeg, lame, macOS-Stimmen, Libra-TTS, llama.cpp, lokale Modelle, KI-Anbieter, TTS-Server) – mit Version, Ort bzw. Adresse, Quelle (GitHub, Hugging Face …), ob es lokal oder im Internet läuft und wo Zugangsdaten liegen. Schlüssel selbst werden nie angezeigt.
+- Seitenmenü: Die Seiten-Knöpfe stehen jetzt links untereinander und scrollen nicht mehr weg. Der ☰-Knopf oben links klappt das Menü auf und zu (wird gemerkt).
+
 ## 0.7.3 – Hörbuch-Klang, Weltenbau-Varianten und dichterer Spoilerschutz
 - Hörbuch-Klang (neu, für beide Vertonungen – macOS-Stimmen und TTS-Server): Vor dem Speichern als MP3 wird jede Folge automatisch gemastert – alle Folgen sind gleich laut (−18 LUFS), Spitzen bleiben unter −1,5 dBTP, Brummen und Trittschall werden herausgefiltert. Die unbearbeitete Aufnahme liegt wie bisher in `_wav`.
   - Rückblenden (Folgentyp „Rückblende“) bekommen ein eigenes, leicht entrücktes Klangbild.

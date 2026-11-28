@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import austausch, audio, chatgpt, fehlerspeicher, libra, regie, tts, daily, vorlage, episodes, genres, profiles, llm, textimport, news, timeline, migrations, providers, pruefstand, quality, runs, service, status, stilprofil, stimmen, szenarien, update, vergleich, worlds
+from . import austausch, audio, chatgpt, fehlerspeicher, libra, lokalki, programme, regie, tts, daily, vorlage, episodes, genres, profiles, llm, textimport, news, timeline, migrations, providers, pruefstand, quality, runs, service, status, stilprofil, stimmen, szenarien, update, vergleich, worlds
 
 STATIC = Path(__file__).with_name("static")
 FAVICON = STATIC / "favicon"
@@ -1467,6 +1467,108 @@ def post_libra_setup(req, body):
     return {"job": _start_job(None, "Libra-TTS einrichten", "Libra-TTS (1–2 GB)", work)}
 
 
+# ---- Mitgelieferte lokale KI (llama.cpp) und Übersicht der Zusatzprogramme
+
+@route("GET", "/api/lokalki")
+def get_lokalki(req, body):
+    return lokalki.status()
+
+
+def _lokal_job(title: str, target: str, fn) -> dict:
+    def work(job_id):
+        notes = []
+        result = fn(notes.append)
+        return result or (notes[-1] if notes else "fertig")
+    return _start_job(None, title, target, work)
+
+
+@route("POST", "/api/lokalki/programm")
+def post_lokalki_program(req, body):
+    def fn(echo):
+        lokalki.programm_einrichten(echo)
+        lokalki.eintragen()
+        return f"llama-server {lokalki.programm_version()} eingerichtet."
+    return {"job": _lokal_job("Lokale KI einrichten", "llama.cpp (ca. 15–40 MB)", fn)}
+
+
+@route("POST", r"/api/lokalki/modelle/(?P<mid>[a-z0-9._-]+)/laden")
+def post_lokalki_model(req, body, mid):
+    m = lokalki.modell(mid)
+
+    def fn(echo):
+        lokalki.modell_laden(mid, echo)
+        if not (lokalki._load().get("rollen") or {}).get(m["rolle"]):
+            lokalki.rolle_setzen(m["rolle"], mid)
+        lokalki.eintragen()
+        return f"{m['name']} geladen."
+    return {"job": _lokal_job("Modell laden", f"{m['name']} ({m.get('groesse_gb', '?')} GB)", fn)}
+
+
+@route("POST", r"/api/lokalki/modelle/(?P<mid>[a-z0-9._-]+)/beiseite")
+def post_lokalki_model_aside(req, body, mid):
+    lokalki.modell_beiseite(mid)
+    lokalki.eintragen()
+    return lokalki.status()
+
+
+@route("PUT", "/api/lokalki/rollen")
+def put_lokalki_roles(req, body):
+    return lokalki.rolle_setzen(str(body.get("rolle") or ""), body.get("modell") or None,
+                                int(body["kontext"]) if body.get("kontext") else None)
+
+
+@route("POST", "/api/lokalki/starten")
+def post_lokalki_start(req, body):
+    rolle = str(body.get("rolle") or "funktion")
+    if rolle not in lokalki.ROLLEN:
+        raise HTTPError(400, "Unbekannte Rolle.")
+    return {"job": _lokal_job("Lokale KI starten", lokalki.ROLLEN[rolle],
+                              lambda echo: f"{lokalki.ROLLEN[rolle]} läuft: {lokalki.bereit(rolle)}")}
+
+
+@route("POST", "/api/lokalki/stoppen")
+def post_lokalki_stop(req, body):
+    for rolle in ([body["rolle"]] if body.get("rolle") in lokalki.ROLLEN else list(lokalki.ROLLEN)):
+        lokalki.stoppen(rolle)
+    return lokalki.status()
+
+
+@route("POST", "/api/lokalki/chat")
+def post_lokalki_chat(req, body):
+    rolle = str(body.get("rolle") or "funktion")
+    messages = body.get("nachrichten")
+    if rolle not in lokalki.ROLLEN or not isinstance(messages, list) or not messages:
+        raise HTTPError(400, "Rolle und Nachrichten angeben.")
+    clean = [{"role": m.get("role"), "content": str(m.get("content") or "")[:20000]} for m in messages[-20:]
+             if isinstance(m, dict) and m.get("role") in ("system", "user", "assistant")]
+    try:
+        return lokalki.chat(rolle, clean, int(body.get("max_tokens") or 800))
+    except lokalki.LokalError as exc:
+        raise HTTPError(502, str(exc))
+
+
+@route("POST", "/api/lokalki/aufgaben")
+def post_lokalki_tasks(req, body):
+    lokalki.eintragen()
+    return {"zugeordnet": lokalki.aufgaben_zuordnen()}
+
+
+@route("POST", "/api/lokalki/katalog")
+def post_lokalki_catalog(req, body):
+    lokalki.katalog_pruefen()
+    return lokalki.status()
+
+
+@route("PUT", "/api/settings/nur-lokal")
+def put_only_local(req, body):
+    return {"nur_lokal": providers.set_only_local(bool(body.get("an")))}
+
+
+@route("GET", "/api/zusatzprogramme")
+def get_programs(req, body):
+    return programme.uebersicht()
+
+
 @route("POST", "/api/libra/starten")
 def post_libra_start(req, body):
     if not libra.eingerichtet():
@@ -1749,6 +1851,8 @@ def serve(port: int = 8765, open_browser: bool = True) -> None:
     daily.start_scheduler(_start_job)
     threading.Thread(target=update.auto_check, daemon=True).start()
     threading.Thread(target=libra.sicherstellen, daemon=True).start()  # mitgelieferter TTS-Server, falls eingerichtet
+    threading.Thread(target=lokalki.katalog_pruefen, daemon=True).start()  # Modellkatalog von GitHub (still)
+    threading.Thread(target=lokalki.eintragen, daemon=True).start()  # geladene lokale Modelle als Anbieter
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
@@ -1758,3 +1862,4 @@ def serve(port: int = 8765, open_browser: bool = True) -> None:
     finally:
         server.server_close()
         libra._beim_beenden()
+        lokalki.alle_stoppen()

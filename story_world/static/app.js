@@ -147,6 +147,21 @@ applyExpert();
 
 // ------------------------------------------------------------ Navigation
 
+// Seiten-Menü links (Burger): offen/zu wird gemerkt; es steht fest und scrollt nicht mit der Seite weg
+function applyMenu(open) {
+  document.body.classList.toggle("menu-open", open);
+  $("#btn-menu").setAttribute("aria-expanded", open ? "true" : "false");
+}
+function placeMenu() { document.documentElement.style.setProperty("--top-h", $(".top").offsetHeight + "px"); }
+$("#btn-menu").addEventListener("click", () => {
+  const open = !document.body.classList.contains("menu-open");
+  store("sw-menu", open ? "1" : "0");
+  applyMenu(open);
+});
+window.addEventListener("resize", placeMenu);
+placeMenu();
+applyMenu(load("sw-menu") !== "0");
+
 $("#tabs").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-view]");
   if (!b) return;
@@ -1940,7 +1955,8 @@ function applyTheme(theme) {
 // ------------------------------------------------------------ Einstellungen
 
 const SUBS = [["anbieter", "KI-Anbieter"], ["aufgaben", "Modelle je Aufgabe"], ["qualitaet", "↳ Qualität der Modelle"], ["menschen", "Menschen & Profile"], ["darstellung", "Darstellung"],
-  ["tts", "TTS-Server"], ["welt", "Diese Welt"], ["schnittstellen", "Schnittstellen"], ["sicherung", "Sicherung"], ["update", "Update"]];
+  ["lokal", "Lokale KI"], ["tts", "TTS-Server"], ["programme", "Zusatzprogramme"], ["welt", "Diese Welt"], ["schnittstellen", "Schnittstellen"],
+  ["sicherung", "Sicherung"], ["update", "Update"]];
 const STATUS_TXT = { ok: "verbunden", fehler: "Fehler", ungeprueft: "nicht geprüft" };
 const statusChip = (s) => `<span class="chip st-${s === "ok" ? "fertig" : s === "fehler" ? "fehler" : "offen"}">${STATUS_TXT[s] || esc(s)}</span>`;
 const SUB = {};
@@ -1957,6 +1973,115 @@ VIEWS.einstellungen = async (el) => {
     <div id="set-main" class="stack"></div></div>`;
   el.querySelectorAll("[data-sub]").forEach((b) => (b.onclick = () => { S.sub = b.dataset.sub; render(); }));
   await SUB[S.sub]($("#set-main"));
+};
+
+// ---- Lokale KI (mitgeliefert: llama.cpp + Modelle aus dem Katalog, alles in zusatz/llm)
+const ROLLEN_TXT = { funktion: "Funktionsmodell", text: "Textmodell" };
+let lokalTimer = null;
+SUB.lokal = async (el) => {
+  const [st, set] = await Promise.all([api("/api/lokalki"), api("/api/settings")]);
+  const gb = (n) => (n == null ? "?" : String(n).replace(".", ",")) + " GB";
+  const dl = st.download;
+  const rows = st.modelle.map((m) => `<tr>
+      <td><b>${esc(m.name)}</b>${m.unzensiert ? ' <span class="chip st-offen">unzensiert</span>' : ""}
+        ${m.status === "empfohlen" ? ' <span class="chip st-fertig">empfohlen</span>' : m.status === "zurueckgezogen" || m.status === "veraltet" ? ` <span class="chip st-fehler">${esc(m.status)}</span>` : ""}
+        <div class="small muted">${esc(m.info || "")}</div>
+        <div class="small muted">${esc(m.repo)} · ${esc(m.lizenz || "")} · ab ${esc(m.ram_gb || "?")} GB Arbeitsspeicher</div></td>
+      <td>${ROLLEN_TXT[m.rolle] || esc(m.rolle)}</td><td>${gb(m.groesse_gb)}</td>
+      <td>${m.vorhanden ? `<span class="chip st-fertig">geladen</span>${m.laeuft.length ? ' <span class="chip st-fertig">läuft</span>' : ""}`
+        : `<button class="primary" data-laden="${esc(m.id)}">Laden</button>`}</td>
+      <td>${m.vorhanden ? `<button class="ghost" data-beiseite="${esc(m.id)}" title="Datei nach zusatz/llm/models/_old">beiseitelegen</button>` : ""}</td></tr>`).join("");
+  const rolleBox = (r) => {
+    const choices = st.modelle.filter((m) => m.vorhanden && m.rolle === r);
+    return `<div class="field"><label>${ROLLEN_TXT[r]} ${st.laeuft[r] ? '<span class="chip st-fertig">läuft</span>' : '<span class="chip st-offen">aus</span>'}</label>
+      <div class="row" style="flex-wrap:nowrap"><select data-rolle="${r}"><option value="">– keins –</option>
+        ${choices.map((m) => `<option value="${esc(m.id)}" ${st.rollen[r] === m.id ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
+        <input type="number" min="2048" max="262144" step="1024" data-kontext="${r}" value="${esc(st.kontext[r] || 16384)}" title="Kontextfenster (Token)" style="max-width:110px">
+        <button class="ghost" data-start="${r}" ${st.rollen[r] ? "" : "disabled"}>Starten</button>
+        <button class="ghost" data-stop="${r}">Stoppen</button></div></div>`;
+  };
+  el.innerHTML = `<h2>Lokale KI</h2>
+    <div class="card stack"><h3 style="margin:0">Privatsphäre</h3>
+      <label class="row" style="margin:0;color:var(--text);text-transform:none;letter-spacing:0;font-size:14px;font-weight:400">
+        <input type="checkbox" id="lk-nur" style="width:auto" ${set.nur_lokal ? "checked" : ""}> Nur lokal – kein Text verlässt diesen Rechner bzw. dein Heimnetz, auch nicht als Ausweichmodell</label>
+      <p class="small muted">Erlaubt sind dann nur die mitgelieferte lokale KI und Anbieter mit Adresse auf diesem Rechner oder im eigenen Netz (z. B. LM Studio, Ollama).
+        Fehlt für eine Aufgabe ein lokales Modell, bricht der Lauf mit einem klaren Hinweis ab statt ins Internet auszuweichen.</p></div>
+    <div class="card stack"><h3 style="margin:0">Programm (llama.cpp)</h3>
+      <div>${st.programm.vorhanden ? `<span class="chip st-fertig">eingerichtet</span> llama-server ${esc(st.programm.build)} <span class="small muted">(${esc(st.programm.pfad)})</span>`
+        : '<span class="chip st-offen">nicht eingerichtet</span> Einmaliger Download ca. 15–40 MB von GitHub (ggml-org/llama.cpp).'}</div>
+      ${st.programm.vorhanden && st.programm.katalog_build && st.programm.katalog_build !== st.programm.build ? `<div class="small">Neuere Programmversion im Katalog: ${esc(st.programm.katalog_build)}</div>` : ""}
+      <div class="row"><button class="${st.programm.vorhanden ? "ghost" : "primary"}" id="lk-prog">${st.programm.vorhanden ? "Neu laden" : "Einrichten"}</button>
+        <span class="small muted">System: ${esc(st.plattform)} · Arbeitsspeicher: ${esc(st.arbeitsspeicher_gb ?? "?")} GB ·
+        ${st.beide_gleichzeitig ? "beide Modelle können gleichzeitig laufen" : "zu wenig Speicher für beide: es läuft immer nur das gerade gebrauchte"}</span></div></div>
+    <div class="card stack"><h3 style="margin:0">Modelle (Katalog vom ${esc(st.katalog_stand || "?")})</h3>
+      ${dl ? `<div class="small"><b>Download:</b> ${esc(dl.datei)} – ${(dl.geladen / 1e9).toFixed(2).replace(".", ",")} von ${(dl.gesamt / 1e9).toFixed(2).replace(".", ",")} GB</div>` : ""}
+      <table><tr><th>Modell</th><th>Rolle</th><th>Größe</th><th></th><th></th></tr>${rows}</table>
+      <div class="row"><button class="ghost" id="lk-kat">Katalog auf GitHub prüfen</button>
+        <span class="small muted">Alles liegt in <code>zusatz/llm/</code> – mit dem Programmordner per ZIP auf einen anderen Rechner mitnehmbar. Updates ersetzen nie Programm oder Modelle.</span></div></div>
+    <div class="card stack"><h3 style="margin:0">Rollen</h3>
+      <p class="small muted">Funktionsmodell: Thema, Planer, Prüfer, Archivar, Bewerter, Regie, Weltenbau … · Textmodell: Autor und Lektor.</p>
+      ${rolleBox("funktion")}${rolleBox("text")}
+      <div class="row"><button class="ghost" id="lk-rollen">Rollen speichern</button>
+        <button class="ki" id="lk-aufg">Aufgaben lokal zuordnen</button>
+        <span class="small muted">trägt die lokalen Modelle unter „Modelle je Aufgabe“ als 1. Wahl ein; bisherige Modelle rutschen nach hinten.</span></div></div>
+    <div class="card stack"><h3 style="margin:0">Testchat</h3>
+      <div class="row" style="flex-wrap:nowrap"><select id="lk-chat-rolle"><option value="funktion">Funktionsmodell</option><option value="text">Textmodell</option></select>
+        <input id="lk-chat-sys" placeholder="Systemanweisung (optional), z. B. Antworte auf Deutsch."></div>
+      <div id="lk-chat-log" class="stack" style="max-height:340px;overflow:auto"></div>
+      <div class="row" style="flex-wrap:nowrap"><textarea id="lk-chat-in" rows="2" placeholder="Frage an das lokale Modell …"></textarea>
+        <button class="primary" id="lk-chat-send">Senden</button><button class="ghost" id="lk-chat-neu">Neu</button></div>
+      <div class="small muted">Der Chat läuft nur auf diesem Rechner. Das erste Senden lädt das Modell (einige Sekunden).</div></div>
+    ${st.log ? `<details><summary class="muted small">Letzte Meldungen des Servers</summary><code class="small">${esc(st.log)}</code></details>` : ""}`;
+  $("#lk-nur").onchange = () => guard(async () => { await api("/api/settings/nur-lokal", { method: "PUT", body: { an: $("#lk-nur").checked } }); toast($("#lk-nur").checked ? "Nur lokal ist an." : "Nur lokal ist aus.", "ok"); });
+  const job = (path) => guard(async () => { await api(path, { method: "POST", body: {} }); toast("Gestartet – Fortschritt oben bei den Aufträgen."); pollJobs(); watch(); });
+  const watch = () => { clearTimeout(lokalTimer); lokalTimer = setTimeout(() => { if (S.view === "einstellungen" && S.sub === "lokal") render(); }, 4000); };
+  if (dl || S.jobsRunning) watch();
+  $("#lk-prog").onclick = () => job("/api/lokalki/programm");
+  el.querySelectorAll("[data-laden]").forEach((b) => (b.onclick = () => job(`/api/lokalki/modelle/${b.dataset.laden}/laden`)));
+  el.querySelectorAll("[data-beiseite]").forEach((b) => (b.onclick = () => guard(async () => { await api(`/api/lokalki/modelle/${b.dataset.beiseite}/beiseite`, { method: "POST", body: {} }); render(); })));
+  el.querySelectorAll("[data-start]").forEach((b) => (b.onclick = () => guard(async () => { await api("/api/lokalki/starten", { method: "POST", body: { rolle: b.dataset.start } }); toast("Wird gestartet …"); pollJobs(); watch(); })));
+  el.querySelectorAll("[data-stop]").forEach((b) => (b.onclick = () => guard(async () => { await api("/api/lokalki/stoppen", { method: "POST", body: { rolle: b.dataset.stop } }); render(); })));
+  $("#lk-kat").onclick = () => guard(async () => { await api("/api/lokalki/katalog", { method: "POST", body: {} }); toast("Katalog geprüft.", "ok"); render(); });
+  $("#lk-rollen").onclick = () => guard(async () => {
+    for (const r of ["funktion", "text"]) {
+      await api("/api/lokalki/rollen", { method: "PUT", body: { rolle: r, modell: el.querySelector(`[data-rolle="${r}"]`).value, kontext: Number(el.querySelector(`[data-kontext="${r}"]`).value) } });
+    }
+    toast("Rollen gespeichert.", "ok"); render();
+  });
+  $("#lk-aufg").onclick = () => guard(async () => { const r = await api("/api/lokalki/aufgaben", { method: "POST", body: {} }); toast(`${Object.keys(r.zugeordnet).length} Aufgaben lokal zugeordnet.`, "ok"); });
+  const history = [];
+  const show = () => { $("#lk-chat-log").innerHTML = history.map((m) => `<div class="card" style="padding:8px 12px;${m.role === "user" ? "" : "background:var(--panel2)"}">
+      <div class="small muted">${m.role === "user" ? "Du" : "Modell" + (m.info ? " · " + esc(m.info) : "")}</div><div style="white-space:pre-wrap">${esc(m.content)}</div></div>`).join(""); };
+  $("#lk-chat-neu").onclick = () => { history.length = 0; show(); };
+  $("#lk-chat-send").onclick = () => guard(async () => {
+    const text = $("#lk-chat-in").value.trim();
+    if (!text) return;
+    history.push({ role: "user", content: text }); $("#lk-chat-in").value = ""; show();
+    const sys = $("#lk-chat-sys").value.trim();
+    const msgs = (sys ? [{ role: "system", content: sys }] : []).concat(history.map((m) => ({ role: m.role, content: m.content })));
+    $("#lk-chat-send").disabled = true;
+    try {
+      const r = await api("/api/lokalki/chat", { method: "POST", body: { rolle: $("#lk-chat-rolle").value, nachrichten: msgs } });
+      history.push({ role: "assistant", content: r.antwort || "(leere Antwort)", info: `${r.sekunden} s${r.token_pro_s ? ", " + r.token_pro_s + " Token/s" : ""}` });
+      show();
+    } finally { $("#lk-chat-send").disabled = false; }
+  });
+};
+
+// ---- Zusatzprogramme: alles, was kein Python ist – Transparenz über Quellen und Zugangsdaten
+SUB.programme = async (el) => {
+  const d = await api("/api/zusatzprogramme");
+  const link = (u) => (u && /^https?:\/\//.test(u) ? `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u.replace(/^https?:\/\//, ""))}</a>` : esc(u || ""));
+  el.innerHTML = `<h2>Zusatzprogramme</h2>
+    <div class="card stack"><p class="small muted">Alles, was Story World außer Python nutzt: mitgelieferte Programme, Modelle, Systemprogramme,
+      KI-Anbieter und TTS-Server. ${esc(d.hinweis)} ${d.nur_lokal ? '<span class="chip st-fertig">Nur lokal ist an</span>' : ""}</p>
+      <table><tr><th>Programm</th><th>Art</th><th>Wofür</th><th>Status</th><th>Ort / Adresse</th><th>Quelle</th><th>Zugangsdaten</th></tr>
+      ${d.programme.map((p) => `<tr><td><b>${esc(p.name)}</b>${p.version ? `<div class="small muted">${esc(p.version)}</div>` : ""}</td>
+        <td class="small">${esc(p.art)}</td><td class="small">${esc(p.zweck)}${p.lizenz ? `<div class="muted">Lizenz ${esc(p.lizenz)}</div>` : ""}</td>
+        <td>${p.vorhanden ? '<span class="chip st-fertig">da</span>' : '<span class="chip st-offen">fehlt</span>'}${p.laeuft ? ' <span class="chip st-fertig">läuft</span>' : ""}</td>
+        <td class="small"><code>${esc(p.ort || "")}</code>${p.lokal === false ? '<div class="muted">Internet</div>' : ""}</td>
+        <td class="small">${link(p.quelle)}</td><td class="small">${esc(p.zugang)}</td></tr>`).join("")}</table>
+      <div class="small muted">Konfiguration: <code>${esc(d.konfiguration)}</code></div></div>`;
 };
 
 SUB.anbieter = async (el) => {

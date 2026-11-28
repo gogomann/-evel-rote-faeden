@@ -1,0 +1,530 @@
+"""Lokale KI (mitgeliefert): llama.cpp-Server und GGUF-Modelle, alles im Programmordner zusatz/llm.
+
+Zwei Rollen, je ein eigener Server-Prozess (eigener Port):
+- „funktion“: kleines, schnelles Modell für Thema, Planer, Prüfer, Archivar, Bewerter, Regie, Weltenbau …
+- „text“:     größeres Modell (bis ca. 6 GB) für Autor und Lektor.
+
+Welche Modelle es gibt, steht im Katalog modelle.json (im Programm mitgeliefert; beim Update-Check wird zusätzlich die
+Fassung auf GitHub gelesen, die neuere gilt). Programm und Modelle werden erst auf Wunsch geladen – von GitHub
+(ggml-org/llama.cpp) bzw. Hugging Face –, mit Prüfsumme. Alles liegt unter zusatz/llm/, das Programm lässt sich also
+samt Modellen per ZIP auf einen anderen Rechner mitnehmen. Ein Update ersetzt nie bin/ oder models/; ein ersetztes
+Modell wandert nach models/_old (nichts wird gelöscht).
+
+Je Rolle wird beim ersten Aufruf gestartet; reicht der Arbeitsspeicher nicht für beide, läuft immer nur die gerade
+gebrauchte Rolle. Scheitert ein Aufruf (z. B. Endlosschleife), lädt providers.complete das Modell einmal neu.
+"""
+
+from __future__ import annotations
+
+import atexit
+import hashlib
+import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import tarfile
+import threading
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DIR = ROOT / "zusatz" / "llm"
+BIN = DIR / "bin"
+MODELS = DIR / "models"
+STATE_DIR = ROOT / "_update"
+KATALOG = ROOT / "modelle.json"
+KATALOG_URL = "https://raw.githubusercontent.com/gogomann/-evel-rote-faeden/main/modelle.json"
+HOST = "127.0.0.1"
+PORTS = {"funktion": 8090, "text": 8091}
+ROLLEN = {"funktion": "Funktionsmodell", "text": "Textmodell"}
+# Aufgaben je Rolle (für „Aufgaben lokal zuordnen“)
+AUFGABEN = {"text": ("autor", "lektor"),
+            "funktion": ("standard", "weltenbau", "luecken", "einschuebe", "pruefer", "planer", "archivar", "profil",
+                         "thema", "erwartung", "bewerter", "richter", "regie")}
+START_TIMEOUT = 180
+LOG_MAX = 5 * 1024 * 1024
+
+_LOCK = threading.RLock()
+_PROCS: dict = {}  # rolle -> Popen (nur von diesem Prozess gestartet)
+_DOWNLOAD: dict = {}  # laufender Download: {"datei", "geladen", "gesamt"}
+_ATEXIT = False
+
+
+class LokalError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------- Zustand
+
+def _state_file() -> Path:
+    return STATE_DIR / "lokalki.json"
+
+
+def _load() -> dict:
+    try:
+        return json.loads(_state_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(**changes) -> dict:
+    with _LOCK:
+        state = _load()
+        state.update(changes)
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = _state_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(_state_file())
+        return state
+
+
+# ---------------------------------------------------------------- Katalog
+
+def _read_catalog(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("modelle"), list) else None
+
+
+def katalog() -> dict:
+    """Mitgelieferter Katalog oder – falls neuer – der zuletzt von GitHub geholte (_update/modelle.json)."""
+    own = _read_catalog(KATALOG) or {"stand": "", "modelle": [], "llama_cpp": {}}
+    remote = _read_catalog(STATE_DIR / "modelle.json")
+    return remote if remote and str(remote.get("stand", "")) > str(own.get("stand", "")) else own
+
+
+def katalog_pruefen(timeout: int = 15) -> dict:
+    """Katalog von GitHub holen (beim Update-Check). Fehler sind still – dann gilt der mitgelieferte."""
+    try:
+        request = urllib.request.Request(KATALOG_URL, headers={"User-Agent": "EvelRoteFaeden (Modellkatalog)"})
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            data = json.loads(resp.read(2_000_000).decode("utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("modelle"), list):
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            (STATE_DIR / "modelle.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+    return katalog()
+
+
+def modell(mid: str) -> dict:
+    found = next((m for m in katalog()["modelle"] if m.get("id") == mid), None)
+    if found is None:
+        raise LokalError(f"Modell „{mid}“ steht nicht im Katalog.")
+    return found
+
+
+def modell_pfad(m: dict) -> Path:
+    return MODELS / m["datei"]
+
+
+def vorhanden(m: dict) -> bool:
+    return modell_pfad(m).is_file()
+
+
+# ---------------------------------------------------------------- System
+
+def plattform() -> str:
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
+    return {"darwin": "macos", "windows": "windows"}.get(system, system) + "-" + arch
+
+
+def arbeitsspeicher_gb() -> float | None:
+    try:
+        if platform.system() == "Darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5).stdout
+            return int(out.strip()) / 1e9
+        if os.name == "nt":
+            import ctypes
+
+            class _Mem(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                            ("avail", ctypes.c_ulonglong), ("tp", ctypes.c_ulonglong), ("ap", ctypes.c_ulonglong),
+                            ("tv", ctypes.c_ulonglong), ("av", ctypes.c_ulonglong), ("ae", ctypes.c_ulonglong)]
+            mem = _Mem()
+            mem.len = ctypes.sizeof(_Mem)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem))
+            return mem.total / 1e9
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            return int(fh.readline().split()[1]) * 1024 / 1e9
+    except Exception:  # noqa: BLE001 – nur eine Schätzung
+        return None
+
+
+def server_exe() -> Path | None:
+    name = "llama-server.exe" if os.name == "nt" else "llama-server"
+    found = sorted(BIN.rglob(name)) if BIN.is_dir() else []
+    return found[0] if found else None
+
+
+def programm_version() -> str:
+    return _load().get("build") or ""
+
+
+# ---------------------------------------------------------------- Herunterladen
+
+def _download(url: str, target: Path, sha256: str | None = None, label: str = "", progress=None) -> Path:
+    """Datei laden (…teil, dann umbenennen), optional mit Prüfsumme. Ein abgebrochener Download beginnt neu."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".teil")
+    digest = hashlib.sha256()
+    request = urllib.request.Request(url, headers={"User-Agent": "EvelRoteFaeden (Lokale KI)"})
+    _DOWNLOAD.update({"datei": label or target.name, "geladen": 0, "gesamt": 0})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as resp, open(partial, "wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            _DOWNLOAD["gesamt"] = total
+            done, last = 0, 0.0
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+                digest.update(chunk)
+                done += len(chunk)
+                _DOWNLOAD["geladen"] = done
+                if progress and time.time() - last > 2:
+                    last = time.time()
+                    progress(done, total)
+        if sha256 and digest.hexdigest() != sha256.lower():
+            raise LokalError(f"Prüfsumme von {target.name} stimmt nicht – Download verworfen.")
+        partial.replace(target)
+        return target
+    finally:
+        _DOWNLOAD.clear()
+        if partial.exists():
+            partial.unlink()  # unvollständiges Zwischenergebnis dieses Downloads
+
+
+def programm_einrichten(echo=print) -> Path:
+    """llama-server für dieses System von GitHub (ggml-org/llama.cpp, Build aus dem Katalog) nach zusatz/llm/bin."""
+    info = katalog().get("llama_cpp") or {}
+    build, files = info.get("build"), info.get("dateien") or {}
+    pattern = files.get(plattform())
+    if not build or not pattern:
+        raise LokalError(f"Für dieses System ({plattform()}) gibt es im Katalog kein llama.cpp-Paket.")
+    name = pattern.format(build=build)
+    url = f"{info.get('quelle', 'https://github.com/ggml-org/llama.cpp').rstrip('/')}/releases/download/{build}/{name}"
+    echo(f"Lade llama.cpp {build} ({name}) von GitHub …")
+    archive = _download(url, STATE_DIR / "downloads" / name, label=name)
+    target = BIN / build
+    if BIN.is_dir():  # älteres Programm nicht löschen, sondern beiseitelegen
+        for old in [p for p in BIN.iterdir() if p.is_dir() and p.name != build and not p.name.startswith("_")]:
+            (BIN / "_old").mkdir(exist_ok=True)
+            shutil.move(str(old), str(BIN / "_old" / f"{old.name}-{int(time.time())}"))
+    target.mkdir(parents=True, exist_ok=True)
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(target)
+    else:
+        with tarfile.open(archive) as t:
+            if hasattr(tarfile, "data_filter"):
+                t.extractall(target, filter="data")
+            else:
+                t.extractall(target)
+    exe = server_exe()
+    if exe is None:
+        raise LokalError("Im Paket fehlt llama-server.")
+    if os.name != "nt":
+        for path in exe.parent.iterdir():
+            if path.is_file():
+                path.chmod(path.stat().st_mode | 0o111)
+        if platform.system() == "Darwin":
+            subprocess.run(["xattr", "-dr", "com.apple.quarantine", str(target)], capture_output=True, timeout=60)
+    _save(build=build, programm_am=time.strftime("%Y-%m-%d %H:%M"))
+    echo(f"llama-server bereit: {exe.relative_to(ROOT)}")
+    return exe
+
+
+def modell_laden(mid: str, echo=print) -> Path:
+    """GGUF von Hugging Face nach zusatz/llm/models (mit Prüfsumme)."""
+    m = modell(mid)
+    target = modell_pfad(m)
+    if target.is_file():
+        return target
+    url = f"https://huggingface.co/{m['repo']}/resolve/main/{m['datei']}"
+    echo(f"Lade {m['name']} ({m.get('groesse_gb', '?')} GB) von Hugging Face ({m['repo']}) …")
+
+    def progress(done, total):
+        echo(f"{m['name']}: {done / 1e9:.1f} von {total / 1e9:.1f} GB")
+    _download(url, target, m.get("sha256"), m["name"], progress)
+    echo(f"{m['name']} geladen.")
+    return target
+
+
+def modell_beiseite(mid: str) -> None:
+    """Modell nicht mehr nutzen: Datei nach models/_old (nicht löschen)."""
+    m = modell(mid)
+    path = modell_pfad(m)
+    if path.is_file():
+        stoppen_wenn(mid)
+        (MODELS / "_old").mkdir(parents=True, exist_ok=True)
+        path.replace(MODELS / "_old" / path.name)
+    zuordnung = _load().get("rollen") or {}
+    _save(rollen={r: x for r, x in zuordnung.items() if x != mid})
+
+
+# ---------------------------------------------------------------- Rollen und Server
+
+def rollen() -> dict:
+    """rolle -> Modell-id (gewählt; sonst das erste geladene empfohlene Modell der Rolle)."""
+    chosen = dict(_load().get("rollen") or {})
+    for rolle in ROLLEN:
+        if chosen.get(rolle) and any(m["id"] == chosen[rolle] and vorhanden(m) for m in katalog()["modelle"]):
+            continue
+        chosen[rolle] = next((m["id"] for m in katalog()["modelle"] if m.get("rolle") == rolle and vorhanden(m)
+                              and m.get("status") != "zurueckgezogen"), None)
+    return chosen
+
+
+def rolle_setzen(rolle: str, mid: str | None, kontext: int | None = None) -> dict:
+    if rolle not in ROLLEN:
+        raise LokalError("Unbekannte Rolle.")
+    if mid:
+        m = modell(mid)
+        if not vorhanden(m):
+            raise LokalError(f"{m['name']} ist noch nicht geladen.")
+    state = _load()
+    zuordnung = dict(state.get("rollen") or {})
+    zuordnung[rolle] = mid
+    kontexte = dict(state.get("kontext") or {})
+    if kontext:
+        kontexte[rolle] = max(2048, min(262144, int(kontext)))
+    _save(rollen=zuordnung, kontext=kontexte)
+    stoppen(rolle)  # beim nächsten Aufruf mit dem neuen Modell
+    eintragen()
+    return status()
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((HOST, port))
+            return True
+        except OSError:
+            return False
+
+
+def _health(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{port}/health", timeout=2) as resp:
+            return json.loads(resp.read(2000).decode("utf-8")).get("status") == "ok"
+    except (OSError, ValueError):
+        return False
+
+
+def _alive(rolle: str) -> bool:
+    proc = _PROCS.get(rolle)
+    return proc is not None and proc.poll() is None
+
+
+def _kontext(rolle: str, m: dict) -> int:
+    return int((_load().get("kontext") or {}).get(rolle) or m.get("kontext") or 16384)
+
+
+def _args(m: dict, rolle: str, port: int) -> list:
+    args = [str(server_exe()), "-m", str(modell_pfad(m)), "--host", HOST, "--port", str(port),
+            "-c", str(_kontext(rolle, m)), "-ngl", "999", "--jinja"]
+    if not m.get("denken"):
+        args += ["--reasoning-budget", "0"]  # kein endloses „Nachdenken“: die Antwort kommt sofort
+    return args + [str(a) for a in m.get("server_argumente") or []]
+
+
+def _log_handle():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    log = STATE_DIR / "lokalki.log"
+    if log.exists() and log.stat().st_size > LOG_MAX:
+        os.replace(log, log.with_suffix(".log.1"))
+    return open(log, "ab")
+
+
+def log_tail(lines: int = 8) -> str:
+    try:
+        text = (STATE_DIR / "lokalki.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return " | ".join(line.strip() for line in text.strip().splitlines()[-lines:] if line.strip())
+
+
+def _beide_passen() -> bool:
+    ram = arbeitsspeicher_gb()
+    sizes = [modell(mid).get("groesse_gb") or 0 for mid in rollen().values() if mid]
+    return ram is None or ram >= 2.2 * sum(sizes) + 4  # Modelle + Kontext + System
+
+
+def starten(rolle: str) -> int:
+    """Server der Rolle starten (falls nicht schon). Gibt den Port."""
+    global _ATEXIT
+    with _LOCK:
+        mid = rollen().get(rolle)
+        if not mid:
+            raise LokalError(f"Für „{ROLLEN[rolle]}“ ist kein Modell geladen (Einstellungen → Lokale KI).")
+        if server_exe() is None:
+            raise LokalError("llama-server ist noch nicht eingerichtet (Einstellungen → Lokale KI).")
+        port = PORTS[rolle]
+        if _alive(rolle) and _load().get("laeuft", {}).get(rolle) == mid:
+            return port
+        stoppen(rolle)
+        if not _beide_passen():
+            for other in ROLLEN:
+                if other != rolle:
+                    stoppen(other)  # zu wenig Arbeitsspeicher für beide: nacheinander
+        if not _port_free(port):
+            raise LokalError(f"Port {port} ist belegt – läuft ein anderer llama-server?")
+        m = modell(mid)
+        with _log_handle() as log:
+            log.write(f"\n==== Start {time.strftime('%Y-%m-%d %H:%M:%S')} {rolle} {m['datei']} Port {port}\n".encode())
+            log.flush()
+            _PROCS[rolle] = subprocess.Popen(_args(m, rolle, port), cwd=str(server_exe().parent), stdout=log,
+                                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        laeuft = dict(_load().get("laeuft") or {})
+        laeuft[rolle] = mid
+        _save(laeuft=laeuft)
+        if not _ATEXIT:
+            atexit.register(alle_stoppen)
+            _ATEXIT = True
+        return port
+
+
+def bereit(rolle: str, timeout: float = START_TIMEOUT) -> str:
+    """Rolle starten, falls nötig, und warten, bis das Modell geladen ist. Gibt die Adresse (…/v1)."""
+    port = starten(rolle)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _health(port):
+            return f"http://{HOST}:{port}/v1"
+        if not _alive(rolle):
+            raise LokalError(f"llama-server hat sich beendet. Log: {log_tail()}")
+        time.sleep(0.5)
+    raise LokalError(f"Lokale KI antwortet nach {int(timeout)} s nicht. Log: {log_tail()}")
+
+
+def stoppen(rolle: str) -> bool:
+    with _LOCK:
+        proc = _PROCS.pop(rolle, None)
+        laeuft = dict(_load().get("laeuft") or {})
+        laeuft.pop(rolle, None)
+        _save(laeuft=laeuft)
+        if proc is None or proc.poll() is not None:
+            return False
+        proc.terminate()
+        try:
+            proc.wait(15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(5)
+        return True
+
+
+def stoppen_wenn(mid: str) -> None:
+    for rolle, current in (_load().get("laeuft") or {}).items():
+        if current == mid:
+            stoppen(rolle)
+
+
+def neu_laden(rolle: str) -> str:
+    """Modell entladen und frisch laden (nach Endlosschleife oder Absturz)."""
+    stoppen(rolle)
+    return bereit(rolle)
+
+
+def alle_stoppen() -> None:
+    for rolle in list(_PROCS):
+        try:
+            stoppen(rolle)
+        except Exception:  # noqa: BLE001 – beim Beenden nie hängen bleiben
+            pass
+
+
+# ---------------------------------------------------------------- Anbieter-Einträge
+
+def eintragen() -> list:
+    """Je Rolle mit geladenem Modell ein Anbieter „Lokal · …“ (Einstellungen → KI-Anbieter); Adresse fest je Rolle."""
+    from . import providers
+    out = []
+    with providers._LOCK:
+        cfg = providers.load()
+        for rolle, mid in rollen().items():
+            entry = next((p for p in cfg["providers"] if p.get("lokal_rolle") == rolle), None)
+            if not mid:
+                continue
+            fields = {"name": f"Lokal · {ROLLEN[rolle]}", "base_url": f"http://{HOST}:{PORTS[rolle]}/v1",
+                      "models": [modell(mid)["name"]], "status": "ok", "lokal_rolle": rolle, "mitgeliefert": True,
+                      "type": "openai", "preset": "lokal", "api_key": ""}
+            if entry is None:
+                entry = {"id": f"p_lokal_{rolle}", **fields}
+                cfg["providers"].append(entry)
+            else:
+                entry.update(fields)
+            out.append(entry["id"])
+        if out:
+            providers.save(cfg)
+    return out
+
+
+def aufgaben_zuordnen() -> dict:
+    """Lokale Modelle als 1. Wahl je Aufgabe eintragen (Textmodell: Autor, Lektor; sonst Funktionsmodell)."""
+    from . import providers
+    ids = {p.get("lokal_rolle"): p for p in providers.load()["providers"] if p.get("lokal_rolle")}
+    done = {}
+    for rolle, tasks in AUFGABEN.items():
+        p = ids.get(rolle) or ids.get("funktion") or ids.get("text")
+        if not p:
+            continue
+        for task in tasks:
+            cfg = providers.load()
+            old = [e for e in cfg["tasks"].get(task, []) if e.get("provider") != p["id"]]
+            providers.set_chain(task, ([{"provider": p["id"], "model": p["models"][0]}] + old)[:providers.MAX_CHAIN])
+            done[task] = p["name"]
+    return done
+
+
+def chat(rolle: str, messages: list, max_tokens: int = 800, temperature: float = 0.7) -> dict:
+    """Testchat auf der Konfigurationsseite: direkte Frage an das Modell der Rolle."""
+    address = bereit(rolle)
+    body = json.dumps({"messages": messages, "max_tokens": max_tokens, "temperature": temperature,
+                       "stream": False}).encode("utf-8")
+    started = time.time()
+    request = urllib.request.Request(f"{address}/chat/completions", data=body,
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=600) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except OSError as exc:
+        raise LokalError(f"Lokale KI antwortet nicht: {exc}")
+    choice = (data.get("choices") or [{}])[0]
+    usage = data.get("usage") or {}
+    seconds = time.time() - started
+    return {"antwort": (choice.get("message") or {}).get("content") or "", "sekunden": round(seconds, 1),
+            "token": usage.get("completion_tokens"),
+            "token_pro_s": round((usage.get("completion_tokens") or 0) / seconds, 1) if seconds else None}
+
+
+# ---------------------------------------------------------------- Übersicht
+
+def status() -> dict:
+    cat = katalog()
+    zuordnung = rollen()
+    laeuft = _load().get("laeuft") or {}
+    models = []
+    for m in cat["modelle"]:
+        models.append(dict(m, vorhanden=vorhanden(m), pfad=str(modell_pfad(m).relative_to(ROOT)),
+                           rolle_aktiv=[r for r, x in zuordnung.items() if x == m["id"]],
+                           laeuft=[r for r, x in laeuft.items() if x == m["id"] and _alive(r)]))
+    return {"programm": {"vorhanden": server_exe() is not None, "build": programm_version(),
+                         "katalog_build": (cat.get("llama_cpp") or {}).get("build"),
+                         "pfad": str(server_exe().relative_to(ROOT)) if server_exe() else None,
+                         "quelle": (cat.get("llama_cpp") or {}).get("quelle")},
+            "plattform": plattform(), "arbeitsspeicher_gb": round(arbeitsspeicher_gb() or 0, 1) or None,
+            "katalog_stand": cat.get("stand"), "modelle": models, "rollen": zuordnung,
+            "kontext": {r: _kontext(r, modell(mid)) for r, mid in zuordnung.items() if mid},
+            "laeuft": {r: _alive(r) for r in ROLLEN}, "ports": PORTS, "beide_gleichzeitig": _beide_passen(),
+            "download": dict(_DOWNLOAD) or None, "log": log_tail(4)}

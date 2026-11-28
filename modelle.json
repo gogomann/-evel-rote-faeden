@@ -1,0 +1,64 @@
+{
+ "stand": "2026-11-28",
+ "hinweis": "Katalog der mitgelieferten lokalen KI. Die App liest diese Datei von GitHub (main) beim Update-Check; die neuere Fassung (stand) gilt. status: empfohlen | verfuegbar | veraltet | zurueckgezogen. rolle: funktion (Kleinkram, JSON) | text (Autor, Lektor). unzensiert: nur bei Genres ab 18 vorgesehen.",
+ "llama_cpp": {
+  "quelle": "https://github.com/ggml-org/llama.cpp",
+  "build": "b12842",
+  "dateien": {
+   "macos-arm64": "llama-{build}-bin-macos-arm64.tar.gz",
+   "macos-x64": "llama-{build}-bin-macos-x64.tar.gz",
+   "windows-x64": "llama-{build}-bin-win-vulkan-x64.zip",
+   "windows-arm64": "llama-{build}-bin-win-cpu-arm64.zip"
+  }
+ },
+ "modelle": [
+  {
+   "id": "qwen3-4b-instruct-2507-q4km",
+   "name": "Qwen3 4B Instruct 2507 (Q4_K_M)",
+   "rolle": "funktion",
+   "repo": "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+   "datei": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+   "groesse_gb": 2.5,
+   "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+   "lizenz": "apache-2.0",
+   "unzensiert": false,
+   "denken": false,
+   "kontext": 16384,
+   "ram_gb": 8,
+   "status": "empfohlen",
+   "info": "Schnell, ohne Denk-Modus, sehr zuverlässig bei JSON – für Thema, Planer, Prüfer, Archivar, Bewerter, Regie, Weltenbau."
+  },
+  {
+   "id": "gemma-4-e2b-it-q4",
+   "name": "Gemma 4 E2B Instruct (Q4_0)",
+   "rolle": "funktion",
+   "repo": "ggml-org/gemma-4-E2B-it-GGUF",
+   "datei": "gemma-4-E2B-it-Q4_0.gguf",
+   "groesse_gb": 2.84,
+   "sha256": "8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52",
+   "lizenz": "apache-2.0",
+   "unzensiert": false,
+   "denken": false,
+   "kontext": 16384,
+   "ram_gb": 8,
+   "status": "verfuegbar",
+   "info": "Von Google, gutes Deutsch – Alternative zum Qwen-Funktionsmodell."
+  },
+  {
+   "id": "gemma-4-e4b-it-qat-q4",
+   "name": "Gemma 4 E4B Instruct (QAT Q4_0)",
+   "rolle": "text",
+   "repo": "google/gemma-4-E4B-it-qat-q4_0-gguf",
+   "datei": "gemma-4-E4B_q4_0-it.gguf",
+   "groesse_gb": 5.15,
+   "sha256": "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee",
+   "lizenz": "apache-2.0",
+   "unzensiert": false,
+   "denken": false,
+   "kontext": 16384,
+   "ram_gb": 16,
+   "status": "empfohlen",
+   "info": "Offiziell von Google, schreibt gut Deutsch – Autor und Lektor. Zensiert: für Erotik ein unzensiertes Textmodell wählen."
+  }
+ ]
+}

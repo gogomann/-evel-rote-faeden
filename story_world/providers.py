@@ -188,6 +188,7 @@ def public_provider(p: dict) -> dict:
     out["api_key_maskiert"] = mask(p.get("api_key", ""))
     out["api_key_gesetzt"] = bool(p.get("api_key"))
     out["models_count"] = len(p.get("models") or [])
+    out["lokal"] = is_local(p)
     preset = PRESET_BY_ID.get(p.get("preset"), {})
     out["preset_name"] = preset.get("name", "")
     return out
@@ -203,6 +204,7 @@ def public_settings() -> dict:
                    "werte": cfg.get("task_params", {}).get(t[0], {})} for t in TASKS],
         "theme": cfg["theme"],
         "config_datei": str(config_path()),
+        "nur_lokal": bool(cfg.get("nur_lokal")),
         "eingerichtet": bool(resolve_chain("standard", cfg) or any(resolve_chain(t, cfg) for t in TASK_IDS)),
     }
 
@@ -634,6 +636,47 @@ def task_param(task: str, key: str, default=None, cfg: dict | None = None):
     return cfg.get("task_params", {}).get(task, {}).get(key, default)
 
 
+def is_local(p: dict) -> bool:
+    """Bleibt ein Aufruf auf diesem Rechner bzw. im eigenen Netz? (mitgeliefert, localhost, private Adressen)"""
+    import ipaddress
+    from urllib.parse import urlparse
+    if p.get("lokal_rolle"):
+        return True
+    if p.get("type") in ("chatgpt", "anthropic"):
+        return False
+    host = (urlparse(p.get("base_url") or "").hostname or "").lower()
+    if host in ("localhost",) or host.endswith((".local", ".localhost", ".lan", ".home.arpa")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def only_local(cfg: dict | None = None) -> bool:
+    return bool((cfg or load()).get("nur_lokal"))
+
+
+def set_only_local(value: bool) -> bool:
+    with _LOCK:
+        cfg = load()
+        cfg["nur_lokal"] = bool(value)
+        save(cfg)
+    return bool(value)
+
+
+def _local_filter(chain: list, task: str, cfg: dict | None = None) -> list:
+    """Schalter „Nur lokal“: kein Text verlässt den Rechner bzw. das eigene Netz – auch nicht als Ausweichmodell."""
+    if not only_local(cfg):
+        return chain
+    kept = [e for e in chain if is_local(e[0])]
+    if chain and not kept:
+        raise ProviderError(f"„Nur lokal“ ist eingeschaltet, aber für „{task}“ ist kein lokales Modell eingetragen "
+                            "(Einstellungen → Modelle je Aufgabe bzw. Lokale KI → „Aufgaben lokal zuordnen“).")
+    return kept
+
+
 def resolve_chain(task: str, cfg: dict | None = None) -> list:
     cfg = cfg or load()
     ids = {p["id"]: p for p in all_providers(cfg)}
@@ -893,7 +936,7 @@ def complete(messages: list, task: str = "standard", json_mode: bool = True, max
         if ident not in seen:
             seen.add(ident)
             unique.append(entry)
-    chain = unique
+    chain = _local_filter(unique, task)
     if not chain:
         raise ProviderError("Keine KI eingerichtet. Einstellungen → KI-Anbieter und Modelle je Aufgabe.")
     from . import fehlerspeicher, runs
@@ -908,8 +951,8 @@ def complete(messages: list, task: str = "standard", json_mode: bool = True, max
         log(f"{number}. Wahl: Anfrage an {label} – warte auf Antwort", "info")
         started = time.time()
         try:
-            text = _chat_once(provider, model, messages, json_mode, max_tokens, temperature, timeout, on_chunk,
-                              lambda t, lvl="info": log(f"{label}: {t}", lvl))
+            text = _guarded_chat(provider, model, messages, json_mode, max_tokens, temperature, timeout, on_chunk,
+                                 lambda t, lvl="info": log(f"{label}: {t}", lvl))
             log(f"Antwort von {label}: {len(text):,} Zeichen in {time.time() - started:.1f} s".replace(",", "."), "ok")
             if record:
                 record(label, messages, text, None, time.time() - started)
@@ -927,6 +970,34 @@ def complete(messages: list, task: str = "standard", json_mode: bool = True, max
             more = " – nächste Wahl springt ein" if number < len(chain) else ""
             log(f"{number}. Wahl fehlgeschlagen ({label}): {exc}{more}", "fehler")
     raise ProviderError("Alle Modelle der Aufgabe sind fehlgeschlagen:\n" + "\n".join(errors))
+
+
+def _guarded_chat(provider: dict, model: str, messages: list, json_mode: bool, max_tokens: int, temperature: float,
+                  timeout: int, on_chunk=None, log=None) -> str:
+    """Mitgelieferte lokale KI: vorher starten (Modell laden), bei Fehler oder Endlosschleife einmal neu laden und mit
+    Wiederholungsstrafe erneut fragen. Alle anderen Anbieter: direkt."""
+    rolle = provider.get("lokal_rolle")
+    if not rolle:
+        return _chat_once(provider, model, messages, json_mode, max_tokens, temperature, timeout, on_chunk, log)
+    from . import lokalki
+    for attempt in (1, 2):
+        try:
+            address = lokalki.bereit(rolle) if attempt == 1 else lokalki.neu_laden(rolle)
+        except lokalki.LokalError as exc:
+            raise ProviderError(f"Lokale KI startet nicht: {exc}")
+        local = dict(provider, base_url=address)
+        try:
+            return _chat_once(local, model, messages, json_mode, max_tokens, temperature, timeout, on_chunk, log)
+        except ProviderError as exc:
+            if attempt == 2:
+                raise
+            if isinstance(exc, _Looping):
+                key = (local.get("base_url"), model)
+                _ADAPT.setdefault(key, set()).add("gegen_schleife")
+                _learn("adapt", key)
+            if log:
+                log(f"{exc} – Modell wird neu geladen, zweiter Versuch", "warnung")
+    raise ProviderError("Lokale KI: kein Ergebnis.")
 
 
 def test_chain(task: str) -> dict:
