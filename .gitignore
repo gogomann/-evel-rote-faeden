@@ -63,3 +63,4 @@ DATENMODELL.md
 # Mitgelieferte lokale KI (llama.cpp): Programm und Modelle werden auf Wunsch geladen – nur lokal
 /zusatz/llm/bin/
 /zusatz/llm/models/
+/zusatz/llm/modelle.eigen.json

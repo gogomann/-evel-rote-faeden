@@ -3,6 +3,11 @@
 Jede Version hat einen Abschnitt `## X.Y.Z – Kurztitel`. Nach einem Update zeigt Evel • Rote Fäden die Abschnitte
 seit der zuletzt genutzten Version als Hinweis an (auch nach manuellem ZIP-Entpacken).
 
+## 0.8.3 – Lokales Modell per Hugging-Face-Adresse
+- Neu: Einstellungen → Lokale KI → „Modell von Hugging Face hinzufügen“. Adresse der Modellseite einfügen (z. B. `https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF`), „Dateien anzeigen“ – Story World zeigt die GGUF-Dateien mit Größe, Lizenz und ob das Modell unzensiert ist, schlägt eine passende Datei vor (Funktionsmodell bis 3,5 GB, Textmodell bis 6 GB, bevorzugt Q4_K_M) und lädt sie mit „Hinzufügen und laden“ samt Prüfsumme nach `zusatz/llm/models`. Danach steht das Modell in der Liste („selbst hinzugefügt“), ist der Rolle zugeordnet, falls dort noch keins war, und erscheint unter KI-Anbieter.
+  - Selbst hinzugefügte Modelle stehen in `zusatz/llm/modelle.eigen.json` – reisen per ZIP mit und werden von Updates nie überschrieben.
+- Funktions- und Textmodell laufen jetzt öfter gleichzeitig: Die Speicherregel rechnet realistischer (Modelle plus Kontext bis etwa 70 % des Arbeitsspeichers). Auf einem Mac mit 16 GB passen z. B. Qwen3 4B und Gemma 4 E4B zusammen – es wird nicht mehr bei jedem Wechsel zwischen den Rollen neu geladen.
+
 ## 0.8.2 – Lokale KI räumt nach einem Neustart auf
 - Fehler behoben: Nach einem Neustart von Story World (z. B. nach einem Update) lief ein zuvor gestartetes lokales Modell unbemerkt weiter – es belegte Arbeitsspeicher und seinen Port, das nächste Modell musste auf einen anderen Port ausweichen. Jetzt beendet Story World beim Start und vor jedem Modellstart solche übrig gebliebenen llama-server aus `zusatz/llm`.
 

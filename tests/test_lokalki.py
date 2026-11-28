@@ -140,6 +140,32 @@ class LokalTests(unittest.TestCase):
             lokalki.PORTS.update(orig[0])
             lokalki.PORT_RANGE = orig[1]
 
+    def test_modell_per_hugging_face_adresse(self):
+        self.assertEqual(lokalki.hf_repo("https://huggingface.co/a/b-GGUF/blob/main/x.gguf?download=1"), "a/b-GGUF")
+        self.assertEqual(lokalki.hf_repo("hf.co/a/b"), "a/b")
+        with self.assertRaises(lokalki.LokalError):
+            lokalki.hf_repo("https://example.com")
+        tree = [{"path": "m-Q8_0.gguf", "size": 8_100_000_000, "lfs": {"oid": "a" * 64}},
+                {"path": "m-Q4_K_M.gguf", "size": 4_900_000_000, "lfs": {"oid": "b" * 64}},
+                {"path": "m-Q3_K_S.gguf", "size": 3_100_000_000, "lfs": {"oid": "c" * 64}},
+                {"path": "mmproj-m.gguf", "size": 900_000_000}, {"path": "README.md", "size": 10}]
+        orig = lokalki._hf_json
+        lokalki._hf_json = lambda path: tree if "/tree/" in path else {"tags": ["license:apache-2.0", "uncensored"]}
+        lokalki.EIGENE = Path(self.tmp.name) / "eigen.json"
+        try:
+            d = lokalki.hf_dateien("https://huggingface.co/x/m-GGUF")
+            self.assertEqual([f["datei"] for f in d["dateien"]], ["m-Q3_K_S.gguf", "m-Q4_K_M.gguf", "m-Q8_0.gguf"])
+            self.assertEqual(d["vorschlag"], {"funktion": "m-Q3_K_S.gguf", "text": "m-Q4_K_M.gguf"})
+            self.assertTrue(d["unzensiert"])
+            self.assertEqual(d["lizenz"], "apache-2.0")
+            m = lokalki.eigenes_modell("x/m-GGUF", "m-Q4_K_M.gguf", "text")
+            self.assertEqual((m["sha256"], m["rolle"], m["unzensiert"]), ("b" * 64, "text", True))
+            self.assertIn(m["id"], [x["id"] for x in lokalki.katalog()["modelle"]])  # steht jetzt im Katalog
+            self.assertTrue(next(x for x in lokalki.katalog()["modelle"] if x["id"] == m["id"])["eigen"])
+        finally:
+            lokalki._hf_json = orig
+            lokalki.EIGENE = lokalki.DIR / "modelle.eigen.json"
+
     def test_zusatzprogramme_ohne_schluessel(self):
         providers.add_provider({"preset": "deepseek", "api_key": "sk-ganz-geheim-999"})
         data = programme.uebersicht()

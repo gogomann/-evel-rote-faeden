@@ -1504,6 +1504,31 @@ def post_lokalki_model(req, body, mid):
     return {"job": _lokal_job("Modell laden", f"{m['name']} ({m.get('groesse_gb', '?')} GB)", fn)}
 
 
+@route("GET", "/api/lokalki/hf")
+def get_lokalki_hf(req, body):
+    try:
+        return lokalki.hf_dateien(_query(req).get("url") or "")
+    except lokalki.LokalError as exc:
+        raise HTTPError(400, str(exc))
+
+
+@route("POST", "/api/lokalki/eigen")
+def post_lokalki_own(req, body):
+    try:
+        m = lokalki.eigenes_modell(str(body.get("repo") or ""), str(body.get("datei") or ""), str(body.get("rolle") or ""),
+                                   body.get("unzensiert"), (body.get("name") or "").strip() or None)
+    except lokalki.LokalError as exc:
+        raise HTTPError(400, str(exc))
+
+    def fn(echo):
+        lokalki.modell_laden(m["id"], echo)
+        if not (lokalki._load().get("rollen") or {}).get(m["rolle"]):
+            lokalki.rolle_setzen(m["rolle"], m["id"])
+        lokalki.eintragen()
+        return f"{m['name']} geladen."
+    return {"modell": m, "job": _lokal_job("Modell laden", f"{m['name']} ({m['groesse_gb']} GB)", fn)}
+
+
 @route("POST", r"/api/lokalki/modelle/(?P<mid>[a-z0-9._-]+)/beiseite")
 def post_lokalki_model_aside(req, body, mid):
     lokalki.modell_beiseite(mid)

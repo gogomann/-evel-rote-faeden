@@ -1983,7 +1983,7 @@ SUB.lokal = async (el) => {
   const gb = (n) => (n == null ? "?" : String(n).replace(".", ",")) + " GB";
   const dl = st.download;
   const rows = st.modelle.map((m) => `<tr>
-      <td><b>${esc(m.name)}</b>${m.unzensiert ? ' <span class="chip st-offen">unzensiert</span>' : ""}
+      <td><b>${esc(m.name)}</b>${m.eigen ? ' <span class="chip">selbst hinzugefügt</span>' : ""}${m.unzensiert ? ' <span class="chip st-offen">unzensiert</span>' : ""}
         ${m.status === "empfohlen" ? ' <span class="chip st-fertig">empfohlen</span>' : m.status === "zurueckgezogen" || m.status === "veraltet" ? ` <span class="chip st-fehler">${esc(m.status)}</span>` : ""}
         <div class="small muted">${esc(m.info || "")}</div>
         <div class="small muted">${esc(m.repo)} · ${esc(m.lizenz || "")} · ab ${esc(m.ram_gb || "?")} GB Arbeitsspeicher</div></td>
@@ -2019,6 +2019,12 @@ SUB.lokal = async (el) => {
       <table><tr><th>Modell</th><th>Rolle</th><th>Größe</th><th></th><th></th></tr>${rows}</table>
       <div class="row"><button class="ghost" id="lk-kat">Katalog auf GitHub prüfen</button>
         <span class="small muted">Alles liegt in <code>zusatz/llm/</code> – mit dem Programmordner per ZIP auf einen anderen Rechner mitnehmbar. Updates ersetzen nie Programm oder Modelle.</span></div></div>
+    <div class="card stack"><h3 style="margin:0">Modell von Hugging Face hinzufügen</h3>
+      <div class="row" style="flex-wrap:nowrap"><input id="hf-url" placeholder="Adresse einfügen, z. B. https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF">
+        <button class="ghost" id="hf-zeigen">Dateien anzeigen</button></div>
+      <div id="hf-res" class="stack"></div>
+      <div class="small muted">Einfach die Adresse der Modellseite kopieren. Story World zeigt die GGUF-Dateien, schlägt eine passende Größe vor
+        (Funktionsmodell bis 3,5 GB, Textmodell bis 6 GB), lädt sie mit Prüfsumme nach <code>zusatz/llm/models</code> und trägt sie ein.</div></div>
     <div class="card stack"><h3 style="margin:0">Rollen</h3>
       <p class="small muted">Funktionsmodell: Thema, Planer, Prüfer, Archivar, Bewerter, Regie, Weltenbau … · Textmodell: Autor und Lektor.</p>
       ${rolleBox("funktion")}${rolleBox("text")}
@@ -2042,6 +2048,26 @@ SUB.lokal = async (el) => {
   el.querySelectorAll("[data-beiseite]").forEach((b) => (b.onclick = () => guard(async () => { await api(`/api/lokalki/modelle/${b.dataset.beiseite}/beiseite`, { method: "POST", body: {} }); render(); })));
   el.querySelectorAll("[data-start]").forEach((b) => (b.onclick = () => guard(async () => { await api("/api/lokalki/starten", { method: "POST", body: { rolle: b.dataset.start } }); toast("Wird gestartet …"); pollJobs(); watch(); })));
   el.querySelectorAll("[data-stop]").forEach((b) => (b.onclick = () => guard(async () => { await api("/api/lokalki/stoppen", { method: "POST", body: { rolle: b.dataset.stop } }); render(); })));
+  $("#hf-zeigen").onclick = () => guard(async () => {
+    const url = $("#hf-url").value.trim();
+    if (!url) return;
+    $("#hf-res").innerHTML = '<span class="small muted">frage Hugging Face …</span>';
+    let d;
+    try { d = await api("/api/lokalki/hf?url=" + encodeURIComponent(url)); } catch (e) { $("#hf-res").innerHTML = ""; throw e; }
+    const pick = (r) => d.vorschlag[r] || d.dateien[0].datei;
+    $("#hf-res").innerHTML = `<div class="small"><b>${esc(d.repo)}</b> · Lizenz ${esc(d.lizenz || "unbekannt")}
+        ${d.unzensiert ? ' · <span class="chip st-offen">unzensiert</span>' : ""} · <a href="${esc(d.link)}" target="_blank" rel="noopener">Seite öffnen</a></div>
+      <div class="row" style="flex-wrap:nowrap"><select id="hf-rolle"><option value="text">Textmodell (Autor, Lektor)</option><option value="funktion">Funktionsmodell (Kleinkram)</option></select>
+        <select id="hf-datei">${d.dateien.map((f) => `<option value="${esc(f.datei)}" ${f.datei === pick("text") ? "selected" : ""}>${esc(f.datei)} – ${String(f.groesse_gb).replace(".", ",")} GB</option>`).join("")}</select></div>
+      <label class="row" style="margin:0;color:var(--text);text-transform:none;letter-spacing:0;font-size:14px;font-weight:400">
+        <input type="checkbox" id="hf-unz" style="width:auto" ${d.unzensiert ? "checked" : ""}> unzensiert (nur für Genres ab 18)</label>
+      <div class="row"><button class="primary" id="hf-laden">Hinzufügen und laden</button></div>`;
+    $("#hf-rolle").onchange = () => { $("#hf-datei").value = pick($("#hf-rolle").value); };
+    $("#hf-laden").onclick = () => guard(async () => {
+      const r = await api("/api/lokalki/eigen", { method: "POST", body: { repo: d.repo, datei: $("#hf-datei").value, rolle: $("#hf-rolle").value, unzensiert: $("#hf-unz").checked } });
+      toast(`${r.modell.name} wird geladen (${String(r.modell.groesse_gb).replace(".", ",")} GB).`); pollJobs(); watch(); render();
+    });
+  });
   $("#lk-kat").onclick = () => guard(async () => { await api("/api/lokalki/katalog", { method: "POST", body: {} }); toast("Katalog geprüft.", "ok"); render(); });
   $("#lk-rollen").onclick = () => guard(async () => {
     for (const r of ["funktion", "text"]) {

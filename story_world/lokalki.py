@@ -38,6 +38,7 @@ MODELS = DIR / "models"
 STATE_DIR = ROOT / "_update"
 KATALOG = ROOT / "modelle.json"
 KATALOG_URL = "https://raw.githubusercontent.com/gogomann/-evel-rote-faeden/main/modelle.json"
+EIGENE = DIR / "modelle.eigen.json"  # selbst hinzugefügte Modelle (Hugging-Face-Adresse) – bleibt im Ordner
 HOST = "127.0.0.1"
 PORTS = {"funktion": 8090, "text": 8091}  # Wunsch-Ports; ist einer belegt, nimmt die Rolle den nächsten freien
 PORT_RANGE = range(8090, 8200)
@@ -94,10 +95,103 @@ def _read_catalog(path: Path) -> dict | None:
 
 
 def katalog() -> dict:
-    """Mitgelieferter Katalog oder – falls neuer – der zuletzt von GitHub geholte (_update/modelle.json)."""
+    """Mitgelieferter Katalog oder – falls neuer – der zuletzt von GitHub geholte (_update/modelle.json),
+    dazu die selbst hinzugefügten Modelle (zusatz/llm/modelle.eigen.json)."""
     own = _read_catalog(KATALOG) or {"stand": "", "modelle": [], "llama_cpp": {}}
     remote = _read_catalog(STATE_DIR / "modelle.json")
-    return remote if remote and str(remote.get("stand", "")) > str(own.get("stand", "")) else own
+    cat = dict(remote if remote and str(remote.get("stand", "")) > str(own.get("stand", "")) else own)
+    eigene = (_read_catalog(EIGENE) or {}).get("modelle") or []
+    known = {m.get("id") for m in cat["modelle"]}
+    cat["modelle"] = list(cat["modelle"]) + [dict(m, eigen=True) for m in eigene if m.get("id") not in known]
+    return cat
+
+
+# ---------------------------------------------------------------- Modelle von Hugging Face (Adresse eingeben)
+
+_SKIP = ("mmproj", "mtp-", "-mtp", "imatrix", "vocab")
+
+
+def hf_repo(url: str) -> str:
+    """„https://huggingface.co/owner/repo/blob/main/x.gguf“, „hf.co/owner/repo“ oder „owner/repo“ → owner/repo."""
+    import re
+    text = (url or "").strip()
+    text = re.sub(r"^https?://", "", text)
+    text = re.sub(r"^(www\.)?(huggingface\.co|hf\.co)/", "", text)
+    parts = [p for p in text.split("?")[0].split("/") if p]
+    if len(parts) < 2 or not re.fullmatch(r"[\w.-]+", parts[0]) or not re.fullmatch(r"[\w.-]+", parts[1]):
+        raise LokalError("Bitte eine Hugging-Face-Adresse eingeben, z. B. https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF")
+    return f"{parts[0]}/{parts[1]}"
+
+
+def _hf_json(path: str):
+    request = urllib.request.Request(f"https://huggingface.co/api/{path}", headers={"User-Agent": "EvelRoteFaeden"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except OSError as exc:
+        raise LokalError(f"Hugging Face nicht erreichbar oder Modell nicht gefunden: {exc}")
+
+
+def _vorschlag(files: list, rolle: str) -> str | None:
+    """Sinnvolle Datei: Funktion bis 3,5 GB, Text bis 6 GB – bevorzugt Q4_K_M, sonst die größte, die passt."""
+    limit = 3.5 if rolle == "funktion" else 6.0
+    fits = [f for f in files if f["groesse_gb"] <= limit]
+    for wish in ("Q4_K_M", "Q4_K_S", "Q4_0", "Q5_K_M", "IQ4_XS"):
+        hit = next((f for f in fits if wish.lower() in f["datei"].lower()), None)
+        if hit:
+            return hit["datei"]
+    return max(fits, key=lambda f: f["groesse_gb"])["datei"] if fits else None
+
+
+def hf_dateien(url: str) -> dict:
+    """GGUF-Dateien eines Hugging-Face-Modells mit Größe und Prüfsumme, dazu Lizenz und Vorschlag je Rolle."""
+    repo = hf_repo(url)
+    info = _hf_json(f"models/{repo}") or {}
+    tree = _hf_json(f"models/{repo}/tree/main?recursive=true") or []
+    files = []
+    for f in tree:
+        path = f.get("path") or ""
+        if not path.lower().endswith(".gguf") or any(k in path.lower() for k in _SKIP):
+            continue
+        if "-of-0" in path:  # in Teile zerlegte Riesenmodelle passen nicht in den Rahmen
+            continue
+        size = f.get("size") or (f.get("lfs") or {}).get("size") or 0
+        files.append({"datei": path, "groesse_gb": round(size / 1e9, 2), "sha256": (f.get("lfs") or {}).get("oid")})
+    files.sort(key=lambda f: f["groesse_gb"])
+    tags = info.get("tags") or []
+    license_ = (info.get("cardData") or {}).get("license") or next((t.split(":", 1)[1] for t in tags
+                                                                    if t.startswith("license:")), "")
+    uncensored = any(k in (repo + " " + " ".join(tags)).lower() for k in ("uncensored", "abliterated", "heretic", "decensored"))
+    if not files:
+        raise LokalError(f"Unter {repo} gibt es keine passende GGUF-Datei (llama.cpp braucht das GGUF-Format).")
+    return {"repo": repo, "lizenz": license_, "unzensiert": uncensored, "dateien": files,
+            "vorschlag": {r: _vorschlag(files, r) for r in ROLLEN}, "link": f"https://huggingface.co/{repo}"}
+
+
+def eigenes_modell(repo: str, datei: str, rolle: str, unzensiert: bool | None = None, name: str | None = None) -> dict:
+    """Modell aus einer Hugging-Face-Adresse in den eigenen Katalog (zusatz/llm/modelle.eigen.json) aufnehmen."""
+    import re
+    if rolle not in ROLLEN:
+        raise LokalError("Rolle wählen: Funktionsmodell oder Textmodell.")
+    found = hf_dateien(repo)
+    f = next((x for x in found["dateien"] if x["datei"] == datei), None)
+    if f is None:
+        raise LokalError(f"{datei} gibt es unter {found['repo']} nicht.")
+    mid = "eigen-" + re.sub(r"[^a-z0-9._-]+", "-", Path(datei).stem.lower()).strip("-")[:80]
+    entry = {"id": mid, "name": name or Path(datei).stem, "rolle": rolle, "repo": found["repo"], "datei": datei,
+             "groesse_gb": f["groesse_gb"], "sha256": f["sha256"], "lizenz": found["lizenz"],
+             "unzensiert": found["unzensiert"] if unzensiert is None else bool(unzensiert), "denken": False,
+             "kontext": 16384, "ram_gb": 8 if f["groesse_gb"] <= 3.5 else 16, "status": "verfuegbar",
+             "info": f"Selbst hinzugefügt am {time.strftime('%d.%m.%Y')} von {found['link']}"}
+    with _LOCK:
+        data = _read_catalog(EIGENE) or {"stand": "", "modelle": []}
+        data["modelle"] = [m for m in data["modelle"] if m.get("id") != mid] + [entry]
+        data["stand"] = time.strftime("%Y-%m-%d %H:%M")
+        EIGENE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = EIGENE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(EIGENE)
+    return entry
 
 
 def katalog_pruefen(timeout: int = 15) -> dict:
@@ -375,9 +469,11 @@ def log_tail(lines: int = 8) -> str:
 
 
 def _beide_passen() -> bool:
+    """Passen beide Modelle samt Kontext gleichzeitig in den Speicher? Auf Apple-Chips darf die Grafik etwa 70 % des
+    Arbeitsspeichers nutzen; je Modell rechnen wir den Kontext-Speicher mit etwa 1,75 GB dazu."""
     ram = arbeitsspeicher_gb()
     sizes = [modell(mid).get("groesse_gb") or 0 for mid in rollen().values() if mid]
-    return ram is None or ram >= 2.2 * sum(sizes) + 4  # Modelle + Kontext + System
+    return ram is None or len(sizes) < 2 or sum(sizes) + 1.75 * len(sizes) <= 0.7 * ram
 
 
 def _fremde_server() -> list:
