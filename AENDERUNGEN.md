@@ -3,6 +3,9 @@
 Jede Version hat einen Abschnitt `## X.Y.Z – Kurztitel`. Nach einem Update zeigt Evel • Rote Fäden die Abschnitte
 seit der zuletzt genutzten Version als Hinweis an (auch nach manuellem ZIP-Entpacken).
 
+## 0.8.5 – Regie-Editor auch im einfachen Modus
+- Fehler behoben: Das Aufklapp-Dreieck „Regie ansehen & ändern“ (Sprechblasen je Absatz mit Person, Stil und Tempo) war nur im Experten-Modus zu sehen. Im Modus „🎛 Einfach“ fehlte es unter der Regie-Zeile ganz. Jetzt steht es immer da.
+
 ## 0.8.4 – Kontext on the fly und Fehler-Lösungs-Speicher
 - Fehler behoben: Bei langen Aufträgen (z. B. Planer mit vollem Kanon) brach die lokale KI mit „Antwort abgeschnitten – Token-Budget zu klein“ ab, auch nach Versuchen mit 32.000 und 64.000 Token. Ursache war nicht das Antwort-Budget, sondern das Kontextfenster des lokalen Modells (Auftrag + Antwort müssen hineinpassen). Jetzt schätzt Story World vor jedem Aufruf, wie viel Platz Auftrag und Antwort brauchen, und vergrößert das Fenster on the fly (auf volle 4.096er-Schritte, höchstens 65.536 Token bzw. was das Modell kann). Der neue Wert wird gemerkt und steht auf der Seite „Lokale KI“. Die sinnlosen Budget-Vervierfachungen entfallen bei der lokalen KI.
 - Die lokale KI braucht für dasselbe Kontextfenster nur noch etwa halb so viel Speicher (Kontext-Speicher in 8 Bit) und bedient einen Auftrag nach dem anderen mit dem ganzen Fenster.

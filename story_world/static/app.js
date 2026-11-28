@@ -3217,7 +3217,7 @@ function regieRow(rg) {
       <select id="tts-regie">${Object.entries(rg.stufen).map(([k, l]) => `<option value="${k}" ${k === rg.stufe ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
       <span class="small muted">${info}</span>
       ${rg.stufe !== "aus" ? `<button class="ghost" id="tts-regie-neu">${rg.vorhanden ? "Neu erstellen" : "Jetzt erstellen"}</button>` : ""}</div>
-    <details class="expert" id="tts-regie-details"><summary class="muted small">Regie ansehen &amp; ändern</summary>
+    <details id="tts-regie-details"><summary class="muted small">Regie ansehen &amp; ändern</summary>
       <div id="tts-regie-edit" class="stack small">lädt …</div></details></div>`;
 }
 
