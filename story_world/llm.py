@@ -353,10 +353,21 @@ def _ops_summary(payload: dict) -> str:
     return f"{len(ops)} Operationen ({new} neu, {len(ops) - new} ergänzen)"
 
 
+def variant_task(task: str, nr: int, total: int, earlier: list) -> str:
+    """Auftrag für Variante nr von total: deutlich andere Lösung als die schon entworfenen."""
+    text = (f"{task}\n\nVARIANTE {nr} VON {total}: Entwirf eine eigenständige Lösung, die sich deutlich von den "
+            "anderen Varianten unterscheidet (anderer Ansatz, andere Eigenschaften, andere Namen) – der Nutzer wählt "
+            "danach eine aus. Beginne die Zusammenfassung mit dem Kern dieser Variante.")
+    if earlier:
+        text += "\nSchon entworfen (nicht wiederholen):\n- " + "\n- ".join(earlier)
+    return text
+
+
 def propose(conn: sqlite3.Connection, task: str, impulse_id: int | None = None, aufgabe: str = "weltenbau",
             art: str | None = None, ziel: str | None = None, job_id: int | None = None,
-            allow_empty: bool = False) -> int | None:
-    """Ruft die KI auf, prüft den Vorschlag (eine Korrekturrunde), speichert ihn und protokolliert jeden Schritt."""
+            allow_empty: bool = False, variante: dict | None = None) -> int | None:
+    """Ruft die KI auf, prüft den Vorschlag (eine Korrekturrunde), speichert ihn und protokolliert jeden Schritt.
+    variante = {"gruppe", "nr", "von"}: einer von mehreren Entwürfen – wird nie automatisch übernommen."""
     conn.commit()  # Protokoll schreibt über eine eigene Verbindung
     run = runs.Run(conn, art or aufgabe, ziel or task.splitlines()[0][:90], aufgabe, task, impulse_id, job_id)
     try:
@@ -412,13 +423,18 @@ def propose(conn: sqlite3.Connection, task: str, impulse_id: int | None = None, 
         elif not getattr(run, "format_notiert", False):
             quality.note(run, "format", aufgabe, first_model, 1.0)
         run.step(f"Vorschlag geprüft: {_ops_summary(payload)}", 90, "ok")
+        if variante:
+            payload["variante"] = dict(variante)
+            payload["zusammenfassung"] = (f"Variante {variante['nr']}/{variante['von']}: "
+                                          + str(payload.get("zusammenfassung") or "").strip())
         proposal_id = service.store_proposal(conn, task, payload, model, impulse_id)
         conn.commit()
         run.step(f"Vorschlag #{proposal_id} gespeichert", 93)
-        applied = maybe_auto_apply(conn, proposal_id, payload, run)
+        applied = False if variante else maybe_auto_apply(conn, proposal_id, payload, run)
         conn.commit()
         if not applied:
-            reason = "Rückfragen der KI" if payload.get("rueckfragen") else "manuelle Freigabe eingestellt"
+            reason = ("eine von mehreren Varianten – du wählst" if variante else
+                      "Rückfragen der KI" if payload.get("rueckfragen") else "manuelle Freigabe eingestellt")
             run.step(f"Wartet auf deine Entscheidung ({reason}) → Vorschläge", 100, "warnung")
         run.finish("fertig", proposal_id)
         return proposal_id

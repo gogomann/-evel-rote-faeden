@@ -18,7 +18,7 @@ import wave
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-from . import episodes, mp3, runs, service, worlds
+from . import episodes, klang, mp3, runs, service, worlds
 
 PAUSE_SAME = 0.45      # Sekunden zwischen Absätzen derselben Stimme
 PAUSE_CHANGE = 0.3     # Sekunden bei Sprecherwechsel
@@ -223,22 +223,29 @@ def render(conn: sqlite3.Connection, slug: str, episode_id: int, synth=None, voi
             wav = target.with_suffix(".wav")
             _concat(parts, wav)
             run.step("Teile zusammengefügt", 92)
+        source, _ = klang.bearbeiten(conn, slug, episode_id, wav, log=run.step)  # Mastering, Audio-Prüfung
         final = wav
         if mp3.available():
             speakers = [mapping[episodes.NARRATOR]] + [v for k, v in mapping.items() if k != episodes.NARRATOR]
-            final = mp3.from_wav(wav, target.with_suffix(".mp3"), mp3.episode_tags(conn, ep, speakers, "hoerspiel"))
+            final = mp3.from_wav(source, target.with_suffix(".mp3"), mp3.episode_tags(conn, ep, speakers, "hoerspiel"))
             run.step("MP3 mit ID3-Tags gespeichert", 96)
         elif shutil.which("afconvert"):
             m4a = target.with_suffix(".m4a")
-            result = subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", str(wav), str(m4a)],
+            result = subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", str(source), str(m4a)],
                                     capture_output=True, text=True, timeout=1800)
             if result.returncode == 0 and m4a.exists():
                 final = m4a
+        quarantine = output_dir(slug) / "_wav"
         if final != wav:
             # WAV nicht löschen, sondern beiseitelegen (Quarantäne statt Löschen)
-            quarantine = output_dir(slug) / "_wav"
             quarantine.mkdir(exist_ok=True)
             wav.replace(quarantine / wav.name)
+            if source != wav:
+                source.unlink(missing_ok=True)  # gemasterte Zwischenstufe – jederzeit neu aus der WAV in _wav
+        elif source != wav:  # nur WAV: die gemasterte Fassung wird die Folge, die unbearbeitete wandert nach _wav
+            quarantine.mkdir(exist_ok=True)
+            wav.replace(quarantine / wav.name)
+            source.replace(wav)
         relative = str(final.relative_to(worlds.worlds_dir()))
         conn.execute("UPDATE episodes SET audio_path = ? WHERE id = ?", (relative, episode_id))
         conn.commit()

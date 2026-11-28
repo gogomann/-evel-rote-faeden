@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from story_world import klang  # noqa: E402
 from story_world import audio, mp3, service, tts, worlds  # noqa: E402
 
 RATE = 24000
@@ -180,6 +181,12 @@ class TTSTests(unittest.TestCase):
             self.assertTrue(any("Ah-u-re-as" in r["input"] for r in sent))      # Aussprache-Lexikon
             self.assertTrue(all(r["language"] == "de" and r["response_format"] == "wav" for r in sent))
             self.assertTrue(path.with_suffix(".json").exists())
+            sound = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))["klang"]
+            self.assertIn("pruefung", sound)                                     # Audio-Prüfung im Begleit-JSON
+            if klang.ffmpeg():                                                   # gemastert, Rohfassung in _wav
+                self.assertTrue(sound["mastering"])
+                self.assertTrue((path.parent / "_wav" / path.name).exists())
+                self.assertFalse(list(path.parent.glob("*.master.wav")))
 
             calls = len(FakeTTS.requests)
             tts.render(conn, slug, 1, as_mp3=False)                              # Zwischenspeicher: keine neuen Aufrufe

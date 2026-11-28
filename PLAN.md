@@ -165,6 +165,9 @@ Quelle, Reisezeiten, Altersfreigabe durch den Menschen.
 - [x] „Ich wähle selbst“: Szenarien warten auf der Seite „Geschichten“ (Titel, Idee, Kanon, Überraschung; Widersprüche und
       Begründung nur mit Backstage), ein Klick erzählt das gewählte Szenario.
 - [ ] Später dasselbe Prinzip für Autor-Kapitel und Weltenbau (z. B. zwei Varianten eines neuen Volks).
+      **Teilweise:** Weltenbau-Varianten umgesetzt (2026-11-28): Welt-Einstellung „Weltenbau-Varianten“ 1–3; ein Impuls ergibt
+      so viele deutlich verschiedene Vorschläge („Variante 1/2 …“, nie automatisch übernommen); wer eine übernimmt, verwirft
+      die übrigen derselben Runde (bleiben im Verlauf). Test: `tests/test_varianten.py`. Autor-Kapitel-Varianten stehen aus.
 - [x] Tests: Anzahl 1 ergibt das heutige Verhalten (bestehender Pipeline-Test); Erwartung sieht kein Backstage
       (Spoiler-Kanarie); Auswahl, eigene Wahl und Speicherung je Folge.
 - [ ] Mit echten Modellen ausprobieren, ob die Überraschungswerte des Bewerters zum eigenen Hörgefühl passen; Zielwerte
@@ -208,7 +211,7 @@ Gegeneinander-Antreten und ein schlankerer Kontext. Einfache Oberfläche für al
 - [x] Nachrichtenquellen (RSS/Atom) anbinden: Abruf ohne Dubletten, neueste Meldungen als Impulse der Art `nachricht`.
 - [x] Ripples (Wechselwirkungen zwischen Strängen): Archivar legt sie an, Planer greift fällige auf und hakt sie ab.
 - [x] Täglicher Lauf per Zeitplan (eingebaut oder per launchd, siehe BETRIEB.md).
-- [x] Hörbuch-Ausgabe für Einschlaf-Folgen: Vertonung mit macOS-Stimmen (.m4a), Player in der Leseansicht. **Teilweise:** ohne Musik/Mastering.
+- [x] Hörbuch-Ausgabe für Einschlaf-Folgen: Vertonung mit macOS-Stimmen (.m4a), Player in der Leseansicht. Mastering und Leitmotive seit `klang.py` (2026-11-28).
 
 ## MVP
 
@@ -276,14 +279,23 @@ Orchestrierung zunächst als einfacher Python-Ablauf; LangGraph, Prefect oder n8
 
 - [x] Segmentiertes JSON für TTS/Studio (Export je Folge); feste Stimme für den Erzähler, Figuren über „Stimme (Hörbuch)“.
 - [x] Aussprache-Lexikon, Kalendernamen im Erzähltext, Folgenlänge ~60 Minuten (8000 Wörter einstellbar), Deutsch. **Teilweise:** weitere Sprachen noch nicht.
-- [ ] Leitmotive, Klangbild für Rückblenden und automatisches Mastering integrieren.
-- [ ] Inhaltliche Überlappung zwischen Folgen sowie Audioqualität prüfen. **Teilweise:** Übergabe fließt in den Autor und wird vom Prüfer kontrolliert; Audioqualität offen.
+- [x] Leitmotive, Klangbild für Rückblenden und automatisches Mastering integrieren (`klang.py`, 2026-11-28): beide Vertonungen
+      mastern vor dem Kodieren (Hochpass, EBU R128 in zwei Durchgängen auf −18 LUFS, True Peak ≤ −1,5 dBTP); Folgen vom Typ
+      „rueckblende“ mit eigenem Klangbild; Leitmotiv-Datei `strang-<Nr>` → `volk-<Nr>` (POV-Figur) → `welt` unter
+      `welten/audio/<welt>/_leitmotive/` leise vor dem Titel und nach dem Schluss. Schalter „Hörbuch-Klang“ je Welt.
+      **Teilweise:** Leitmotiv-Dateien legt man noch von Hand in den Ordner (kein Hochladen in der Oberfläche).
+- [x] Inhaltliche Überlappung zwischen Folgen sowie Audioqualität prüfen. Übergabe fließt in den Autor und wird vom Prüfer
+      kontrolliert; Audio-Prüfung nach jeder Vertonung (Lautheit, True Peak, übersteuerte Samples, Stille > 4 s mit Zeitstelle,
+      Sprechtempo gegen Textlänge) als Warnung im Lauf und im Begleit-JSON („klang“). Tests: `tests/test_klang.py`.
 
 **Ergebnis:** Durchgängiger Export einer geprüften Folge als Hörbuch.
 
 ### 5 – Abnahme und Betrieb
 
-- [ ] Spoilerschutz, Zeitreisen-Abfragen, Kalender, Reise- und Wissensregeln sowie Fehlerfälle Ende-zu-Ende prüfen.
+- [x] Spoilerschutz, Zeitreisen-Abfragen, Kalender, Reise- und Wissensregeln sowie Fehlerfälle Ende-zu-Ende prüfen
+      (`tests/test_ende_zu_ende.py`, über die Web-Schnittstelle wie die Oberfläche, 2026-11-28). Dabei behoben: Reise zu bzw.
+      über einen Backstage-Ort und Konsistenz-Befunde verrieten dessen Namen (jetzt 404 bzw. „einem verborgenen Ort“);
+      Reise ohne Start/Ziel meldete 404 statt 400; Welt aus neuerer Version → 409 mit Hinweis auf das Update statt 500.
 - [ ] Modellwechsel auf Stilbrüche prüfen. **Teilweise:** Sicherung und Wiederherstellung (als neue Welt) sind umgesetzt und getestet.
 - [x] Betriebsablauf und Freigabe dokumentiert (BETRIEB.md); Begleitheft erst nach Entscheidung.
 

@@ -381,12 +381,17 @@ SETTINGS = {
     "stil_anhalten": "stark",
     # Nachbesserung nach dem Lektorat: so viele Runden nachmessen und gezielt überarbeiten (0 = aus)
     "nachbesserung_runden": "2",
+    # Hörbuch-Klang (klang.py): Mastering auf einheitliche Lautheit, Klangbild für Rückblenden, Leitmotive (1 = an)
+    "mastering": "1",
+    # Weltenbau aus Impulsen: so viele deutlich verschiedene Varianten entwerfen (1 = wie bisher); bei 2–3 wählst du
+    "weltenbau_varianten": "1",
 }
-BOOL_SETTINGS = {"auto_uebernehmen", "auto_folge"}
+BOOL_SETTINGS = {"auto_uebernehmen", "auto_folge", "mastering"}
 INT_SETTINGS = {"folge_woerter": (500, 20000, "Folgenlänge"), "nachrichten_pro_tag": (0, 10, "Nachrichten pro Tag"),
                 "sprechtempo": (80, 260, "Sprechtempo"), "abweichung": (0, 3, "Überraschung"),
                 "szenarien": (1, 3, "Anzahl Szenarien"), "min_kanon": (0, 10, "Mindest-Kanonpassung"),
-                "nachbesserung_runden": (0, 3, "Nachbesserungsrunden")}
+                "nachbesserung_runden": (0, 3, "Nachbesserungsrunden"),
+                "weltenbau_varianten": (1, 3, "Varianten beim Weltenbau")}
 CHOICE_SETTINGS = {"kontext_modus": ("voll", "kaskade"), "szenario_wahl": ("automatisch", "ich"),
                    "stil_anhalten": ("stark", "nie")}
 
@@ -1001,6 +1006,20 @@ def apply_proposal(conn: sqlite3.Connection, proposal_id: int) -> dict:
     if row["impulse_id"]:
         set_impulse_status(conn, row["impulse_id"], "eingearbeitet")
     audit(conn, "nutzer", "uebernehmen", "proposals", proposal_id)
+    group = (payload.get("variante") or {}).get("gruppe") if isinstance(payload.get("variante"), dict) else None
+    if group:  # Variante gewählt: die übrigen Varianten derselben Gruppe sind damit verworfen (nicht gelöscht)
+        report["varianten_verworfen"] = []
+        for other in conn.execute("SELECT id, payload FROM proposals WHERE status = 'offen' AND id != ?",
+                                  (proposal_id,)).fetchall():
+            try:
+                same = (json.loads(other["payload"]).get("variante") or {}).get("gruppe") == group
+            except (ValueError, AttributeError):
+                same = False
+            if same:
+                conn.execute("UPDATE proposals SET status='verworfen', decided_at=CURRENT_TIMESTAMP WHERE id=?",
+                             (other["id"],))
+                audit(conn, "nutzer", "verwerfen", "proposals", other["id"], detail="andere Variante gewählt")
+                report["varianten_verworfen"].append(other["id"])
     return report
 
 

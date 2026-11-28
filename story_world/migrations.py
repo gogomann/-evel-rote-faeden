@@ -586,12 +586,16 @@ def _migrate_to_3(connection: sqlite3.Connection) -> None:
         raise RuntimeError(f"Fremdschlüsselprüfung nach Migration fehlgeschlagen: {problems[:5]}")
 
 
+class SchemaTooNew(RuntimeError):
+    """Die Welt stammt aus einer neueren Story-World-Version – dieses Programm muss aktualisiert werden."""
+
+
 def migrate(connection: sqlite3.Connection, db_path: Path | None = None) -> dict:
     """Bringt die Datenbank auf LATEST_VERSION. Gibt Bericht zurück."""
     version = current_version(connection)
     report = {"from": version, "to": version, "backup": None}
     if version > LATEST_VERSION:
-        raise RuntimeError(
+        raise SchemaTooNew(
             f"Datenbank hat Schema-Version {version}, diese Software kennt nur bis {LATEST_VERSION}."
         )
     if version == LATEST_VERSION:

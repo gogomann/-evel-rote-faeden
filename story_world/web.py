@@ -88,6 +88,23 @@ def _impulse_job(slug: str, impulse_id: int) -> dict:
     def work(job_id):
         try:
             with worlds.open_world(slug) as conn:
+                total = int(service.setting(conn, "weltenbau_varianten") or 1)
+                if total > 1:  # mehrere Entwürfe, du wählst einen – die anderen gelten dann als verworfen
+                    group, earlier, made = f"impuls-{impulse_id}-{int(time.time())}", [], 0
+                    for nr in range(1, total + 1):
+                        task = llm.variant_task(llm.impulse_task(impulse), nr, total, earlier)
+                        try:
+                            pid = llm.propose(conn, task, impulse_id=impulse_id, aufgabe="weltenbau",
+                                              art="Impuls", ziel=f"{impulse['title']} (Variante {nr}/{total})",
+                                              job_id=job_id, variante={"gruppe": group, "nr": nr, "von": total})
+                        except llm.LLMError:
+                            continue  # eine gescheiterte Variante blockiert die anderen nicht
+                        made += 1
+                        earlier.append(conn.execute("SELECT summary FROM proposals WHERE id = ?", (pid,)).fetchone()[0])
+                    if not made:
+                        raise llm.LLMError("Keine Variante ist gelungen.")
+                    service.set_impulse_status(conn, impulse_id, "vorschlag")
+                    return f"{made} Varianten warten auf deine Wahl (Vorschläge)."
                 pid = llm.propose(conn, llm.impulse_task(impulse), impulse_id=impulse_id, aufgabe="weltenbau",
                                   art="Impuls", ziel=impulse["title"], job_id=job_id)
                 state = conn.execute("SELECT status FROM proposals WHERE id = ?", (pid,)).fetchone()[0]
@@ -846,6 +863,8 @@ def get_zeit(req, body, slug):
 @route("GET", W + "/reise")
 def get_reise(req, body, slug):
     q = _query(req)
+    if not q.get("von") or not q.get("nach"):
+        raise HTTPError(400, "Bitte Start und Ziel angeben (von, nach).")
     with worlds.open_world(slug) as conn:
         return timeline.travel(conn, int(q["von"]), int(q["nach"]), req.reveal)
 
@@ -1663,6 +1682,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(502, {"fehler": str(exc)})
         except tts.TTSError as exc:
             self._send(502, {"fehler": str(exc)})
+        except migrations.SchemaTooNew as exc:
+            self._send(409, {"fehler": f"{exc} Bitte Story World aktualisieren (Einstellungen → Update)."})
         except update.UpdateError as exc:
             self._send(exc.code, {"fehler": str(exc)})
         except LookupError as exc:

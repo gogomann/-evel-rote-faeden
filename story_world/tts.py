@@ -1147,7 +1147,7 @@ def render(conn: sqlite3.Connection, slug: str, episode_id: int, job_id: int | N
 
 def _render(conn: sqlite3.Connection, slug: str, episode_id: int, job_id: int | None, speak, cfg: dict | None,
             as_mp3: bool | None) -> Path:
-    from . import audio, regie  # Aussprache-Lexikon und Pausen wie bei der macOS-Vertonung
+    from . import audio, klang, regie  # Aussprache-Lexikon und Pausen wie bei der macOS-Vertonung
 
     speak = speak or synth
     own_cfg = cfg is None
@@ -1246,25 +1246,34 @@ def _render(conn: sqlite3.Connection, slug: str, episode_id: int, job_id: int | 
                 writer.close()
         _set_aside(target)
         partial.replace(target)
+        source, sound = klang.bearbeiten(conn, slug, episode_id, target, log=run.step)  # Mastering, Prüfung
         final = target
         if as_mp3 is None:
             as_mp3 = mp3.available()
+        quarantine = output_dir(slug) / "_wav"
         if as_mp3:
             ep = episodes.get_episode(conn, episode_id)
             speakers = [first_voice.get("stimme_name") or first_voice["stimme"]] + \
                        [v.get("stimme_name") or v["stimme"] for v in p["sprecher"].values() if v["server"]]
-            final = mp3.from_wav(target, target.with_suffix(".mp3"), mp3.episode_tags(conn, ep, speakers, p["modus"]))
-            quarantine = output_dir(slug) / "_wav"
+            final = mp3.from_wav(source, target.with_suffix(".mp3"), mp3.episode_tags(conn, ep, speakers, p["modus"]))
             quarantine.mkdir(exist_ok=True)
             _set_aside(quarantine / target.name)
             target.replace(quarantine / target.name)  # WAV nicht löschen, sondern beiseitelegen
+            if source != target:
+                source.unlink(missing_ok=True)  # gemasterte Zwischenstufe – jederzeit neu aus der WAV in _wav
             run.step("MP3 mit ID3-Tags gespeichert", 98)
         else:
             _set_aside(target.with_suffix(".mp3"))  # ältere MP3 würde sonst statt der neuen WAV ausgeliefert
+            if source != target:  # gemasterte Fassung wird die Folge, die unbearbeitete wandert nach _wav
+                quarantine.mkdir(exist_ok=True)
+                _set_aside(quarantine / target.name)
+                target.replace(quarantine / target.name)
+                source.replace(target)
         target.with_suffix(".json").write_text(json.dumps(
             {k: v for k, v in p.items() if k != "segmente"} | {"datei": final.name, "erstellt": time.strftime("%Y-%m-%d %H:%M"),
                                                               "abtastrate": rate, "stuecke": total,
                                                               "regie": regie.zusammenfassung(conn, episode_id),
+                                                              "klang": sound,
                                                               "segmente": spoken_segments},
             ensure_ascii=False, indent=1), encoding="utf-8")
         relative = str(final.relative_to(worlds.worlds_dir()))

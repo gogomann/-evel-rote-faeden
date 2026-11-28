@@ -163,9 +163,21 @@ def _movers(conn: sqlite3.Connection, reveal: bool = True) -> list:
     return [t for t in service.list_rows(conn, "technologies", reveal)["rows"] if t.get("speed")]
 
 
+HIDDEN_PLACE = "einem verborgenen Ort"
+
+
+def _place_names(conn: sqlite3.Connection, reveal: bool) -> dict:
+    """Ortsnamen für Ausgaben; Backstage-Orte heißen ohne Backstage nur „einem verborgenen Ort“ (Spoilerschutz)."""
+    return {r[0]: (r[1] if reveal or r[2] == "offen" else HIDDEN_PLACE)
+            for r in conn.execute("SELECT id, name, visibility FROM locations")}
+
+
 def travel(conn: sqlite3.Connection, start: int, goal: int, reveal: bool = False) -> dict:
+    for place in (start, goal):
+        if not _visible(conn, "locations", place, reveal):
+            raise LookupError("Ort nicht gefunden.")  # geheim oder nicht vorhanden – beides sieht gleich aus
     distance, path = shortest(conn, start, goal)
-    names = {r[0]: r[1] for r in conn.execute("SELECT id, name FROM locations")}
+    names = _place_names(conn, reveal)
     result = {"von": names.get(start), "nach": names.get(goal), "entfernung": distance,
               "pfad": [names.get(p, f"#{p}") for p in path], "reisezeiten": []}
     if distance is None:
@@ -202,7 +214,7 @@ def _visible(conn, table: str, row_id, reveal: bool) -> bool:
 def check(conn: sqlite3.Connection, reveal: bool = False) -> dict:
     issues, hidden = [], 0
     names = {r[0]: r[1] for r in conn.execute("SELECT id, name FROM characters")}
-    places = {r[0]: r[1] for r in conn.execute("SELECT id, name FROM locations")}
+    places = _place_names(conn, reveal)
 
     def add(char_id, kind, severity, text):
         nonlocal hidden

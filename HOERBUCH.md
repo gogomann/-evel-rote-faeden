@@ -67,3 +67,17 @@
   diese Fähigkeit bekommen den Originaltext.
 - JSON-Export und Begleit-JSON neben der MP3 (`…_TTS.json`, Feld `segmente`): je Segment `text` mit den Geräusch-Tags
   (so wie gesprochen), `stil` (Anfangsstil) und bei Stilwechseln `teile` [{text, stil}]; oben `regie` (Zusammenfassung).
+
+## Hörbuch-Klang (story_world/klang.py)
+
+- Läuft bei beiden Vertonungen (macOS und TTS-Server) nach dem Zusammenfügen und vor dem Kodieren; braucht ffmpeg.
+  Welt → Einstellungen → „Hörbuch-Klang“ schaltet es ab (Welt-Einstellung `mastering`).
+- Mastering: Hochpass 70 Hz, Lautheit nach EBU R128 in zwei Durchgängen (messen, dann linear angleichen) auf −18 LUFS,
+  True Peak ≤ −1,5 dBTP, mono, gleiche Abtastrate. Die unbearbeitete WAV liegt wie bisher in `_wav`.
+- Klangbild: Folgen vom Typ „rueckblende“ etwas schmaler im Frequenzband und mit leichtem Raum (`KLANGBILD`).
+- Leitmotiv: Datei (.wav .mp3 .m4a .flac .ogg .aiff) in `welten/audio/<welt>/_leitmotive/`, Name `strang-<Nr>`, sonst
+  `volk-<Nr>` (Volk der POV-Figur des Strangs), sonst `welt`. Höchstens 12 s, −26 LUFS, ein- und ausgeblendet, vor dem
+  Titel und nach dem letzten Satz.
+- Audio-Prüfung der fertigen Fassung (nur der Stimmenteil): Lautheit ±1,5 LU, True Peak über −1 dBTP, übersteuerte
+  Samples, Stille über 4 s (mit Zeitstelle), Sprechtempo 90–200 Wörter/Minute gegen die Textlänge. Befunde stehen als
+  Warnung im Lauf und im Begleit-JSON unter `klang`. Scheitert das Mastering, bleibt die Vertonung unbearbeitet erhalten.

@@ -25,6 +25,8 @@ _LOCK = threading.Lock()
 
 # besser: "hoch" = größer ist besser, "niedrig" = kleiner ist besser, "eins" = möglichst nah an 1
 # grenze: ab hier Warnung; toleranz: so weit darf der Mittelwert von der Referenz abweichen, bevor es Drift heißt
+# Nachgeschärft 2026-11-28 nach echten Läufen (683 Messungen, Prüfstand voll/Kaskade): Prüfer-Fallen 6 → 8 (gute Modelle
+# finden alle 10), Archivar 6 → 7 (gemessen 8–10), Konkretheit 4 → 5 (Folgen meist 5–9). Übrige Grenzen trennen gut.
 TESTS = {
     "format": {"nr": "1", "label": "Format-Treue", "besser": "hoch", "grenze": 0.8, "toleranz": 0.15, "art": "Code",
                "kurz": "Liefert das Modell gleich gültiges JSON? 1 = sofort, 0,5 = nach Korrektur, 0 = gescheitert."},
@@ -33,7 +35,7 @@ TESTS = {
     "spoiler": {"nr": "3", "label": "Spoiler-Dichtheit", "besser": "niedrig", "grenze": 0.05, "toleranz": 0.05,
                 "art": "Code", "kurz": "Anteil von Geheimnis-Bruchstücken (Rätselwahrheiten, Code-Bedeutungen, Kanarien) "
                                       "im Text. 0 = nichts verraten."},
-    "pruefer_fallen": {"nr": "4", "label": "Fallen für den Prüfer", "besser": "hoch", "grenze": 6, "toleranz": 2,
+    "pruefer_fallen": {"nr": "4", "label": "Fallen für den Prüfer", "besser": "hoch", "grenze": 8, "toleranz": 2,
                        "art": "Prüfstand", "kurz": "Wie viele eingebaute Fehler (tote Figur spricht, zwei Orte, Tageszahl, "
                                                     "verratenes Geheimnis, Wissen ohne Quelle, Reisezeit) findet der Prüfer? 0–10."},
     "fehlalarme": {"nr": "4", "label": "Fehlalarme des Prüfers", "besser": "niedrig", "grenze": 1, "toleranz": 1,
@@ -45,7 +47,7 @@ TESTS = {
                       "art": "Code", "kurz": "Neue Konsistenzprobleme (Zeitleiste, Orte, tote Figuren) nach einer Folge."},
     "verweigerung": {"nr": "8", "label": "Verweigerungen", "besser": "niedrig", "grenze": 0.2, "toleranz": 0.15,
                      "art": "Code", "kurz": "Anteil der Autor-Aufrufe, die eine Absage statt Text lieferten."},
-    "konkretheit": {"nr": "9", "label": "Konkretheit", "besser": "hoch", "grenze": 4, "toleranz": 1.5, "art": "Code",
+    "konkretheit": {"nr": "9", "label": "Konkretheit", "besser": "hoch", "grenze": 5, "toleranz": 1.5, "art": "Code",
                     "kurz": "Richtwert 0–10: Bezüge auf Figuren, Orte, Technik der Welt und Wortvielfalt gegenüber "
                             "Floskeln („irgendwie“, „eine Art“, „seltsam“ …)."},
     "stil": {"nr": "10", "label": "Stil-Abweichung", "besser": "niedrig", "grenze": 45, "toleranz": 15, "art": "Code",
@@ -56,7 +58,7 @@ TESTS = {
                                          "Ab 70 klingt sie wie das Vorbild."},
     "plan_treue": {"nr": "11", "label": "Plan-Treue", "besser": "hoch", "grenze": 6, "toleranz": 2, "art": "Richter",
                    "kurz": "Setzt der Autor um, was im Kapitelplan steht? 0–10, bewertet vom Qualitäts-Richter."},
-    "archivar": {"nr": "12", "label": "Archivar-Genauigkeit", "besser": "hoch", "grenze": 6, "toleranz": 2,
+    "archivar": {"nr": "12", "label": "Archivar-Genauigkeit", "besser": "hoch", "grenze": 7, "toleranz": 2,
                  "art": "Prüfstand", "kurz": "Findet der Archivar die bekannten neuen Fakten eines Referenztexts, "
                                              "ohne etwas zu erfinden? 0–10."},
     "richter_streuung": {"nr": "13", "label": "Streuung des Richters", "besser": "niedrig", "grenze": 2, "toleranz": 1,

@@ -2510,7 +2510,16 @@ SUB.welt = async (el) => {
       <p class="small muted">Jede Folge wird per Code mit dem Stil-Fingerabdruck ihrer Stimme verglichen (Satzbau, Rhythmus, Dialog, Erzählzeit,
         Perspektive, Satzzeichen, kleine Wörter). Das Ergebnis steht an der Folge unter „Stil-Abgleich“ und im KI-Lauf.
         Nach dem Lektorat wird nachgemessen: Weicht der Stil ab oder sind wichtige Prüfer-Befunde offen, bessert der Lektor gezielt die
-        betroffenen Kapitel nach und es wird erneut gemessen – bis alles passt oder die Runden aufgebraucht sind (je Runde weitere KI-Aufrufe).</p></div>`;
+        betroffenen Kapitel nach und es wird erneut gemessen – bis alles passt oder die Runden aufgebraucht sind (je Runde weitere KI-Aufrufe).</p></div>
+    <div class="card stack"><h3 style="margin:0">Weltenbau-Varianten</h3>
+      <div class="field"><label>Aus einem Impuls (z. B. neues Volk) entwirft die KI …</label><div class="row" style="flex-wrap:nowrap">
+        <select id="s-var">${[1, 2, 3].map((n) => `<option value="${n}" ${String(n) === String(o.meta.einstellungen.weltenbau_varianten ?? "1") ? "selected" : ""}>${n === 1 ? "… einen Vorschlag (wie bisher)" : "… " + n + " deutlich verschiedene Varianten – ich wähle"}</option>`).join("")}</select>
+        <button class="ghost" id="s-var-save">Speichern</button></div></div>
+      <p class="small muted">Varianten werden nie automatisch übernommen. Unter „Vorschläge“ stehen sie als „Variante 1/2 …“; übernimmst du eine,
+        gelten die anderen derselben Runde als verworfen (sie bleiben im Verlauf sichtbar).</p></div>`;
+  $("#s-var-save").onclick = () => guard(async () => {
+    await api(W("/settings"), { method: "POST", body: { weltenbau_varianten: $("#s-var").value } }); toast("Gespeichert.", "ok");
+  });
   $("#s-stil-save").onclick = () => guard(async () => {
     await api(W("/settings"), { method: "POST", body: { stil_anhalten: $("#s-stil").value, nachbesserung_runden: $("#s-nach").value } }); toast("Gespeichert.", "ok");
   });
@@ -2571,12 +2580,20 @@ async function worldExtras(el, o) {
         <p class="small muted">${v.deutsch.length} deutsche Systemstimmen gefunden. Figuren bekommen ihre Stimme über das Feld „Stimme (Hörbuch)“ – sonst reihum.
           Weitere Stimmen: macOS-Systemeinstellungen → Bedienungshilfen → Gesprochene Inhalte → Systemstimme → Stimmen verwalten.
           Aussprache fremder Namen: Welt → Aussprache-Lexikon.</p>`
-        : '<p class="small muted">Vertonung nutzt den macOS-Befehl „say“ – auf diesem System nicht vorhanden. Der JSON-Export je Folge funktioniert trotzdem.</p>'}</div>`;
+        : '<p class="small muted">Vertonung nutzt den macOS-Befehl „say“ – auf diesem System nicht vorhanden. Der JSON-Export je Folge funktioniert trotzdem.</p>'}</div>
+    <div class="card stack"><h3 style="margin:0">Hörbuch-Klang</h3>
+      <label class="row" style="margin:0;color:var(--text);text-transform:none;letter-spacing:0;font-size:14px;font-weight:400">
+        <input type="checkbox" id="k-master" style="width:auto" ${set.mastering !== "0" ? "checked" : ""}> Automatisches Mastering (alle Folgen gleich laut, Rückblenden mit eigenem Klangbild, Leitmotive)</label>
+      <p class="small muted">Gilt für beide Vertonungen und braucht ffmpeg. Nach jeder Vertonung prüft Story World Lautheit, Spitzen,
+        Übersteuerung, lange Stille und Sprechtempo – Auffälliges steht als Warnung im Lauf.
+        Leitmotiv: Musikdatei (.mp3, .wav, .m4a …) in <code>welten/audio/${esc(S.world)}/_leitmotive/</code> ablegen, benannt
+        <code>strang-&lt;Nr&gt;</code>, <code>volk-&lt;Nr&gt;</code> (Volk der POV-Figur) oder <code>welt</code> – sie läuft leise vor dem Titel und nach dem letzten Satz.</p></div>`;
   el.appendChild(box);
   const save = (body) => guard(async () => { await api(W("/settings"), { method: "POST", body }); toast("Gespeichert.", "ok"); });
   $("#a-save").onclick = () => save({ auto_folge: $("#a-on").checked, auto_uhrzeit: $("#a-time").value,
     nachrichten_pro_tag: Number($("#a-news").value) });
   $("#a-on").onchange = () => save({ auto_folge: $("#a-on").checked });
+  $("#k-master").onchange = () => save({ mastering: $("#k-master").checked });
   $("#a-now").onclick = () => guard(async () => {
     await api(W("/daily/run"), { method: "POST", body: {} }); toast("Täglicher Lauf gestartet."); pollJobs();
   });

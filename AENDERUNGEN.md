@@ -3,6 +3,18 @@
 Jede Version hat einen Abschnitt `## X.Y.Z – Kurztitel`. Nach einem Update zeigt Evel • Rote Fäden die Abschnitte
 seit der zuletzt genutzten Version als Hinweis an (auch nach manuellem ZIP-Entpacken).
 
+## 0.7.3 – Hörbuch-Klang, Weltenbau-Varianten und dichterer Spoilerschutz
+- Hörbuch-Klang (neu, für beide Vertonungen – macOS-Stimmen und TTS-Server): Vor dem Speichern als MP3 wird jede Folge automatisch gemastert – alle Folgen sind gleich laut (−18 LUFS), Spitzen bleiben unter −1,5 dBTP, Brummen und Trittschall werden herausgefiltert. Die unbearbeitete Aufnahme liegt wie bisher in `_wav`.
+  - Rückblenden (Folgentyp „Rückblende“) bekommen ein eigenes, leicht entrücktes Klangbild.
+  - Leitmotive: Eine Musikdatei (.mp3, .wav, .m4a, .flac, .ogg, .aiff) unter `welten/audio/<welt>/_leitmotive/` mit dem Namen `strang-<Nr>`, `volk-<Nr>` (Volk der POV-Figur) oder `welt` läuft leise vor dem Titel und nach dem letzten Satz, ein- und ausgeblendet (höchstens 12 Sekunden).
+  - Abschaltbar je Welt: Welt → Einstellungen → „Hörbuch-Klang“. Braucht ffmpeg; ohne ffmpeg bleibt alles wie bisher (Hinweis im Lauf).
+- Audio-Prüfung nach jeder Vertonung: Lautheit, Spitzen, übersteuerte Stellen (Knackser), lange Stille über 4 Sekunden mit Zeitstelle (abgebrochenes Stück?) und Sprechtempo gegen die Textlänge (fehlen Stücke oder sind welche doppelt?). Auffälliges steht als Warnung im KI-Lauf und im JSON neben der MP3 (`klang`).
+- Weltenbau-Varianten (neu): Welt → Einstellungen → „Weltenbau-Varianten“. Bei 2 oder 3 entwirft die KI aus einem Impuls (z. B. „neues Volk“) entsprechend viele deutlich verschiedene Vorschläge („Variante 1/2 …“). Varianten werden nie automatisch übernommen – du wählst unter „Vorschläge“ eine aus, die anderen derselben Runde gelten dann als verworfen (sie bleiben im Verlauf sichtbar). Scheitert eine Variante, kommen die übrigen trotzdem.
+- Spoilerschutz: „Zeit & Reisen“ verriet den Namen eines geheimen (Backstage-)Orts, wenn er Start, Ziel oder Zwischenstation einer Reise war, und die Konsistenzprüfung nannte ihn in ihren Befunden. Jetzt gibt es einen geheimen Ort ohne Backstage schlicht nicht, in Befunden heißt er „einem verborgenen Ort“.
+- Klarere Fehlermeldungen: Reise ohne Start oder Ziel → „Bitte Start und Ziel angeben“ statt „nicht gefunden“. Eine Welt aus einer neueren Evel-Version meldet „Bitte Story World aktualisieren (Einstellungen → Update)“ statt „Interner Fehler“.
+- Qualität der Modelle: drei Warngrenzen nach echten Läufen nachgeschärft – Fallen für den Prüfer ab unter 8 (statt 6) von 10, Archivar-Genauigkeit ab unter 7 (statt 6), Konkretheit ab unter 5 (statt 4).
+- Neue automatische Tests: Ende-zu-Ende über die Oberfläche (Spoilerschutz auf allen Seiten, Zeitreise, Kalendernamen, Reise- und Wissensregeln, Fehlerfälle, Ausfall der KI ohne halbe Änderungen), Hörbuch-Klang und Weltenbau-Varianten.
+
 ## 0.7.2 – Figuren einer Geschichte gehen nicht mehr verloren
 - Fehler behoben: Legte der Planer neue Figuren falsch an (z. B. „ergänzen“ mit einer ausgedachten Nummer statt „anlegen“ – passiert vor allem bei kleinen lokalen Modellen), wurden sie stillschweigend übersprungen. Der Autor schrieb dann ohne Figurenliste („0 Figuren besetzt“), holte sich Figuren aus anderen Geschichten dazu (aus einer Geschichte zwischen zwei Personen wurden sechs) und schrieb alles als Erzähler.
   - Jetzt legt Evel solche Figuren, Orte und Jobs selbst richtig an; Verweise wie `@Iva` oder die ausgedachte Nummer zeigen danach auf den richtigen Eintrag. Gehört eine Nummer zu einem anderen Eintrag (z. B. Mara statt Iva), wird dieser nicht überschrieben.
