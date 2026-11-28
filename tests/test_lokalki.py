@@ -113,6 +113,33 @@ class LokalTests(unittest.TestCase):
         self.assertTrue((lokalki.MODELS / "_old" / "t.gguf").exists())  # nicht gelöscht
         self.assertIsNone(lokalki.rollen()["text"])
 
+    def test_eigener_freier_port_und_anbieter_adresse(self):
+        import socket
+        busy = socket.socket()
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        taken = busy.getsockname()[1]
+        orig = (dict(lokalki.PORTS), lokalki.PORT_RANGE)
+        try:
+            lokalki.PORTS["text"] = taken
+            lokalki.PORT_RANGE = range(taken, taken + 20)
+            chosen = lokalki._choose_port("text")
+            self.assertNotEqual(chosen, taken)                      # belegter Port wird übersprungen
+            self.assertEqual(lokalki.port("text"), chosen)          # gemerkt …
+            cat = {"stand": "1", "llama_cpp": {}, "modelle": [{"id": "t", "name": "Text", "rolle": "text", "datei": "t.gguf"}]}
+            lokalki.KATALOG.write_text(json.dumps(cat), encoding="utf-8")
+            lokalki.MODELS.mkdir(parents=True)
+            (lokalki.MODELS / "t.gguf").write_bytes(b"x")
+            lokalki.eintragen()
+            entry = next(p for p in providers.load()["providers"] if p.get("lokal_rolle") == "text")
+            self.assertEqual(entry["base_url"], f"http://127.0.0.1:{chosen}/v1")  # … und unter KI-Anbieter eingetragen
+            self.assertEqual(lokalki.status()["ports"]["text"], chosen)
+        finally:
+            busy.close()
+            lokalki.PORTS.clear()
+            lokalki.PORTS.update(orig[0])
+            lokalki.PORT_RANGE = orig[1]
+
     def test_zusatzprogramme_ohne_schluessel(self):
         providers.add_provider({"preset": "deepseek", "api_key": "sk-ganz-geheim-999"})
         data = programme.uebersicht()

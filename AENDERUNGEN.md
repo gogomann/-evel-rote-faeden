@@ -3,6 +3,11 @@
 Jede Version hat einen Abschnitt `## X.Y.Z – Kurztitel`. Nach einem Update zeigt Evel • Rote Fäden die Abschnitte
 seit der zuletzt genutzten Version als Hinweis an (auch nach manuellem ZIP-Entpacken).
 
+## 0.8.1 – Lokale KI: eigener Port, kein Gedankentext
+- Fehler behoben: Beim Wechsel zwischen Funktions- und Textmodell meldete die lokale KI „llama-server hat sich beendet“ bzw. „Port 8091 ist belegt“. Jede Rolle sucht sich jetzt selbst einen freien Port (zuerst den bisherigen, sonst den nächsten freien ab 8090), merkt ihn und trägt ihn unter Einstellungen → KI-Anbieter („Lokal · …“) automatisch richtig ein. Der Port steht auf der Seite „Lokale KI“ bei jeder Rolle.
+- Beendet sich der Server beim Laden (z. B. weil der Speicher des vorigen Modells noch nicht frei war), startet er einmal von selbst neu.
+- Gemma-Modelle schrieben ihren „Gedankengang“ („Thinking Process …“) in die Antwort. Der Denk-Modus ist jetzt beim Start ganz abgeschaltet – es kommt nur die Antwort.
+
 ## 0.8.0 – Lokale KI mitgeliefert und Seitenmenü
 > **Neu: KI ganz ohne Internet (optional)** – Einstellungen → Lokale KI → „Einrichten“ lädt einmalig das Programm llama.cpp (ca. 15–40 MB, von GitHub: ggml-org/llama.cpp), danach wählst du Modelle (je ca. 2,5–5 GB, von Hugging Face). Nichts wird ohne deinen Klick geladen.
 - Lokale KI (mitgeliefert, `zusatz/llm`): Programm und Modelle liegen im Programmordner – mit dem Ordner per ZIP auf einen anderen Rechner mitnehmbar. Updates ersetzen nie Programm oder Modelle; ein beiseitegelegtes Modell wandert nach `zusatz/llm/models/_old` (nichts wird gelöscht).

@@ -39,7 +39,8 @@ STATE_DIR = ROOT / "_update"
 KATALOG = ROOT / "modelle.json"
 KATALOG_URL = "https://raw.githubusercontent.com/gogomann/-evel-rote-faeden/main/modelle.json"
 HOST = "127.0.0.1"
-PORTS = {"funktion": 8090, "text": 8091}
+PORTS = {"funktion": 8090, "text": 8091}  # Wunsch-Ports; ist einer belegt, nimmt die Rolle den nächsten freien
+PORT_RANGE = range(8090, 8200)
 ROLLEN = {"funktion": "Funktionsmodell", "text": "Textmodell"}
 # Aufgaben je Rolle (für „Aufgaben lokal zuordnen“)
 AUFGABEN = {"text": ("autor", "lektor"),
@@ -306,6 +307,8 @@ def rolle_setzen(rolle: str, mid: str | None, kontext: int | None = None) -> dic
 
 def _port_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        if os.name != "nt":  # wie der Server selbst: alte Verbindungen (TIME_WAIT) blockieren den Port nicht
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((HOST, port))
             return True
@@ -326,6 +329,23 @@ def _alive(rolle: str) -> bool:
     return proc is not None and proc.poll() is None
 
 
+def port(rolle: str) -> int:
+    """Aktueller Port der Rolle (zuletzt benutzt, sonst Wunsch-Port)."""
+    return int((_load().get("ports") or {}).get(rolle) or PORTS[rolle])
+
+
+def _choose_port(rolle: str) -> int:
+    """Eigenen freien Port wählen: bisheriger → Wunsch-Port → nächster freie; nie den Port der anderen Rolle."""
+    others = {int(p) for r, p in (_load().get("ports") or {}).items() if r != rolle and _alive(r)}
+    for candidate in [port(rolle), PORTS[rolle], *PORT_RANGE]:
+        if candidate not in others and _port_free(candidate):
+            ports = dict(_load().get("ports") or {})
+            ports[rolle] = candidate
+            _save(ports=ports)
+            return candidate
+    raise LokalError(f"Kein freier Port zwischen {PORT_RANGE[0]} und {PORT_RANGE[-1]} für die lokale KI.")
+
+
 def _kontext(rolle: str, m: dict) -> int:
     return int((_load().get("kontext") or {}).get(rolle) or m.get("kontext") or 16384)
 
@@ -333,8 +353,8 @@ def _kontext(rolle: str, m: dict) -> int:
 def _args(m: dict, rolle: str, port: int) -> list:
     args = [str(server_exe()), "-m", str(modell_pfad(m)), "--host", HOST, "--port", str(port),
             "-c", str(_kontext(rolle, m)), "-ngl", "999", "--jinja"]
-    if not m.get("denken"):
-        args += ["--reasoning-budget", "0"]  # kein endloses „Nachdenken“: die Antwort kommt sofort
+    if not m.get("denken"):  # kein „Nachdenken“: die Antwort kommt sofort und ohne Gedankentext
+        args += ["--reasoning", "off", "--reasoning-budget", "0"]
     return args + [str(a) for a in m.get("server_argumente") or []]
 
 
@@ -369,21 +389,19 @@ def starten(rolle: str) -> int:
             raise LokalError(f"Für „{ROLLEN[rolle]}“ ist kein Modell geladen (Einstellungen → Lokale KI).")
         if server_exe() is None:
             raise LokalError("llama-server ist noch nicht eingerichtet (Einstellungen → Lokale KI).")
-        port = PORTS[rolle]
         if _alive(rolle) and _load().get("laeuft", {}).get(rolle) == mid:
-            return port
+            return port(rolle)
         stoppen(rolle)
         if not _beide_passen():
             for other in ROLLEN:
-                if other != rolle:
-                    stoppen(other)  # zu wenig Arbeitsspeicher für beide: nacheinander
-        if not _port_free(port):
-            raise LokalError(f"Port {port} ist belegt – läuft ein anderer llama-server?")
+                if other != rolle and stoppen(other):  # zu wenig Arbeitsspeicher für beide: nacheinander
+                    time.sleep(1.5)  # Speicher des anderen Modells erst freigeben lassen
+        port_ = _choose_port(rolle)
         m = modell(mid)
         with _log_handle() as log:
-            log.write(f"\n==== Start {time.strftime('%Y-%m-%d %H:%M:%S')} {rolle} {m['datei']} Port {port}\n".encode())
+            log.write(f"==== Start {time.strftime('%Y-%m-%d %H:%M:%S')} {rolle} {m['datei']} Port {port_}\n".encode())
             log.flush()
-            _PROCS[rolle] = subprocess.Popen(_args(m, rolle, port), cwd=str(server_exe().parent), stdout=log,
+            _PROCS[rolle] = subprocess.Popen(_args(m, rolle, port_), cwd=str(server_exe().parent), stdout=log,
                                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         laeuft = dict(_load().get("laeuft") or {})
         laeuft[rolle] = mid
@@ -391,20 +409,35 @@ def starten(rolle: str) -> int:
         if not _ATEXIT:
             atexit.register(alle_stoppen)
             _ATEXIT = True
-        return port
+        try:
+            eintragen()  # KI-Anbieter zeigt immer den tatsächlichen Port
+        except Exception:  # noqa: BLE001 – Start nicht daran scheitern lassen
+            pass
+        return port_
 
 
 def bereit(rolle: str, timeout: float = START_TIMEOUT) -> str:
-    """Rolle starten, falls nötig, und warten, bis das Modell geladen ist. Gibt die Adresse (…/v1)."""
-    port = starten(rolle)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if _health(port):
-            return f"http://{HOST}:{port}/v1"
-        if not _alive(rolle):
-            raise LokalError(f"llama-server hat sich beendet. Log: {log_tail()}")
-        time.sleep(0.5)
-    raise LokalError(f"Lokale KI antwortet nach {int(timeout)} s nicht. Log: {log_tail()}")
+    """Rolle starten, falls nötig, und warten, bis das Modell geladen ist. Gibt die Adresse (…/v1).
+    Beendet sich der Server beim Laden (z. B. weil der Speicher des vorigen Modells noch nicht frei war), wird
+    einmal neu gestartet."""
+    for attempt in (1, 2):
+        port_ = starten(rolle)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if _health(port_):
+                return f"http://{HOST}:{port_}/v1"
+            if not _alive(rolle):
+                break
+            time.sleep(0.5)
+        else:
+            raise LokalError(f"Lokale KI antwortet nach {int(timeout)} s nicht. Log: {log_tail()}")
+        proc = _PROCS.get(rolle)
+        code = proc.returncode if proc is not None else None
+        stoppen(rolle)
+        if attempt == 2:
+            raise LokalError(f"llama-server hat sich beim Laden beendet (Code {code}). Log: {log_tail()}")
+        time.sleep(2)
+    raise LokalError("Lokale KI startet nicht.")
 
 
 def stoppen(rolle: str) -> bool:
@@ -456,7 +489,7 @@ def eintragen() -> list:
             entry = next((p for p in cfg["providers"] if p.get("lokal_rolle") == rolle), None)
             if not mid:
                 continue
-            fields = {"name": f"Lokal · {ROLLEN[rolle]}", "base_url": f"http://{HOST}:{PORTS[rolle]}/v1",
+            fields = {"name": f"Lokal · {ROLLEN[rolle]}", "base_url": f"http://{HOST}:{port(rolle)}/v1",
                       "models": [modell(mid)["name"]], "status": "ok", "lokal_rolle": rolle, "mitgeliefert": True,
                       "type": "openai", "preset": "lokal", "api_key": ""}
             if entry is None:
@@ -516,7 +549,8 @@ def status() -> dict:
     laeuft = _load().get("laeuft") or {}
     models = []
     for m in cat["modelle"]:
-        models.append(dict(m, vorhanden=vorhanden(m), pfad=str(modell_pfad(m).relative_to(ROOT)),
+        path = modell_pfad(m)
+        models.append(dict(m, vorhanden=vorhanden(m), pfad=str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path),
                            rolle_aktiv=[r for r, x in zuordnung.items() if x == m["id"]],
                            laeuft=[r for r, x in laeuft.items() if x == m["id"] and _alive(r)]))
     return {"programm": {"vorhanden": server_exe() is not None, "build": programm_version(),
@@ -526,5 +560,6 @@ def status() -> dict:
             "plattform": plattform(), "arbeitsspeicher_gb": round(arbeitsspeicher_gb() or 0, 1) or None,
             "katalog_stand": cat.get("stand"), "modelle": models, "rollen": zuordnung,
             "kontext": {r: _kontext(r, modell(mid)) for r, mid in zuordnung.items() if mid},
-            "laeuft": {r: _alive(r) for r in ROLLEN}, "ports": PORTS, "beide_gleichzeitig": _beide_passen(),
+            "laeuft": {r: _alive(r) for r in ROLLEN}, "ports": {r: port(r) for r in ROLLEN},
+            "beide_gleichzeitig": _beide_passen(),
             "download": dict(_DOWNLOAD) or None, "log": log_tail(4)}

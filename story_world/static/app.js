@@ -1993,7 +1993,8 @@ SUB.lokal = async (el) => {
       <td>${m.vorhanden ? `<button class="ghost" data-beiseite="${esc(m.id)}" title="Datei nach zusatz/llm/models/_old">beiseitelegen</button>` : ""}</td></tr>`).join("");
   const rolleBox = (r) => {
     const choices = st.modelle.filter((m) => m.vorhanden && m.rolle === r);
-    return `<div class="field"><label>${ROLLEN_TXT[r]} ${st.laeuft[r] ? '<span class="chip st-fertig">läuft</span>' : '<span class="chip st-offen">aus</span>'}</label>
+    return `<div class="field"><label>${ROLLEN_TXT[r]} ${st.laeuft[r] ? '<span class="chip st-fertig">läuft</span>' : '<span class="chip st-offen">aus</span>'}
+      <span class="small muted" style="text-transform:none;letter-spacing:0">Port ${esc(st.ports[r])} · http://127.0.0.1:${esc(st.ports[r])}/v1</span></label>
       <div class="row" style="flex-wrap:nowrap"><select data-rolle="${r}"><option value="">– keins –</option>
         ${choices.map((m) => `<option value="${esc(m.id)}" ${st.rollen[r] === m.id ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
         <input type="number" min="2048" max="262144" step="1024" data-kontext="${r}" value="${esc(st.kontext[r] || 16384)}" title="Kontextfenster (Token)" style="max-width:110px">
