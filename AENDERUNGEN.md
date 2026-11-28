@@ -3,6 +3,22 @@
 Jede Version hat einen Abschnitt `## X.Y.Z – Kurztitel`. Nach einem Update zeigt Evel • Rote Fäden die Abschnitte
 seit der zuletzt genutzten Version als Hinweis an (auch nach manuellem ZIP-Entpacken).
 
+## 0.7.1 – KI-Fehler werden repariert statt abzubrechen
+- Fehler behoben: Schrieb ein Modell wörtliche Rede mitten in einen Erzähler-Absatz (z. B. „… Neben ihm steht Lena. [Lena] „Trennt eure Quellen.“ Andy nickte …“), wurde daraus keine eigene Sprechblase – der Erzähler las Lenas Satz mit bzw. Lena den Erzähltext. Jetzt wird jeder Sprecher-Tag mit Rede zu einem eigenen Absatz; Erzähltext davor, dazwischen („sagte sie“) und danach geht an den Erzähler. Gilt sofort auch für schon gespeicherte Folgen (Anzeige, Vorlesen, Vertonung, Regie, Export). Sauber formatierte Folgen bleiben unverändert. Hatte eine betroffene Folge schon eine Hörspiel-Regie, bitte die Regie neu erstellen.
+- Regie-Editor mit Sprechblasen: Jeder Absatz besteht im Hörspiel aus Sprechblasen – je Blase eine Zeile mit Person, Stil und Sprechtext. Im Text stehen nur noch Geräusche (`<sigh>` …), keine eckigen Klammern. Steht doch eine Klammer im Text (`[warm]`, `[Lena]` – getippt oder von der KI-Regie), macht Evel daraus beim Speichern ohne KI eine neue Sprechblase dazwischen, mit eingetragener Person bzw. eingetragenem Stil. Bestehende Regien werden beim Öffnen genauso umgebaut – keine neue KI-Regie nötig.
+  - Stil- und Personen-Leiste: Klick teilt die Sprechblase an der Cursorposition, die neue Blase bekommt diesen Stil bzw. diese Person. „＋ Sprechblase“ teilt ohne Änderung, „⤒ zusammenführen“ hängt eine Blase an die davor. „＋ neue Person …“ in der Personen-Auswahl legt einen Namen an, der noch nicht in der Folge vorkommt.
+  - Die Hörspielfassung darf vom Lesetext abweichen; der Folgentext bleibt unverändert. Anhören, Takes und Zusammenfügen bleiben je Absatz.
+- Neue Sprechblasen im Hörspiel: Steht im Sprechtext des Regie-Editors ein Sprecher-Tag (z. B. `[Lena] „Licht aus!“` oder `[Mara] Ja.`), wird das im Hörspiel eine eigene Sprechblase mit der Stimme dieses Sprechers – auch für Namen, die im Folgentext gar nicht vorkommen. `[Erzähler]` schaltet zurück; Erzähltext nach der Rede in Anführungszeichen spricht automatisch der Erzähler. Der lesbare Folgentext bleibt unverändert.
+  - Neue Sprecher erscheinen unter „Vertonung über TTS-Server“ in der Besetzung (Stimme wählbar, sonst automatisch) und im Regie-Editor in der Spalte „Sprecher“ („+ Lena“). Neue Leiste „Sprecher“ im Editor fügt Tags per Klick ein. Stilwechsel bleiben klein geschrieben (`[warm]`), Sprecher groß.
+  - Gilt beim Zusammenfügen, beim Anhören einzelner Absätze und bei neuen Takes. Im JSON-Export und im JSON neben der MP3 ist jede neue Sprechblase ein eigenes Segment mit Sprecher und Stimme (`hoerspiel_eigen`, `absatz` = Nummer des Absatzes im Folgentext).
+- Fehler behoben: Lieferte ein Modell kaputtes JSON (häufig bei lokalen Modellen in LM Studio, z. B. „Extra data“ oder „Expecting ',' delimiter“), brach der KI-Lauf sofort ab – ohne Korrekturrunde und ohne dass die 2./3. Wahl einsprang.
+- Jetzt gibt es bei jeder KI-Antwort immer einen Reparatur-Ablauf, Schritt für Schritt:
+  1. **Evel repariert selbst** (ohne KI): Text nach dem JSON, Anführungszeichen mitten im Text, fehlende oder überzählige Kommas und Klammern, Zeilenumbrüche in Texten.
+  2. **Korrekturrunde:** Klappt das nicht, bekommt dasselbe Modell die Fehlermeldung und soll sauberes JSON liefern.
+  3. **Nächste Wahl:** Bleibt es kaputt, übernimmt die 2. bzw. 3. Wahl aus „Modelle je Aufgabe“ den ursprünglichen Auftrag.
+- Gilt für Weltenbau, Lücken füllen, Impulse, Rückfragen, Vorlagen-Analyse, Hörspiel-Regie, Stil-Steckbrief und alle JSON-Schritte beim Erzeugen einer Folge (Planer, Prüfer, Archivar …). Auch ein Vorschlag, der nach der Korrekturrunde noch ungültig ist, geht jetzt an die nächste Wahl.
+- Jeder Reparaturschritt steht im KI-Lauf und im Nachvollzug; die Format-Treue des Modells wird dabei mitgemessen. Erst wenn alle Wege scheitern, endet der Lauf mit Fehler – mit dem Hinweis, unter „Modelle je Aufgabe“ ein weiteres Modell einzutragen.
+
 ## 0.7.0 – Libra-TTS und Hörspiel-Regie
 > **Wichtig – neue Zusatzfunktion mit größerem Download (optional, einmalig)**
 > Evel bringt jetzt einen eigenen Sprach-Server für Hörspiele mit: **Libra-TTS** – Stimmen mit Sprechstilen und Geräuschen, offline auf deinem Rechner.

@@ -217,6 +217,12 @@ def note(run, test: str, aufgabe: str, modell: str | None, wert: float | None, d
                serie=getattr(run, "serie", None), details=details)
         if hasattr(run, "qa"):
             run.qa.append({"test": test, "aufgabe": aufgabe, "modell": modell, "wert": wert})
+        if test == "format" and modell and wert is not None and getattr(run, "quelle", "live") == "live":
+            from . import fehlerspeicher  # gescheitertes JSON merken, damit die nächste Wahl gleich drankommt
+            if wert <= 0:
+                fehlerspeicher.fehler(aufgabe, modell, "json", "auch nach Korrekturrunde kein gültiges JSON")
+            else:
+                fehlerspeicher.erfolg(aufgabe, modell, ("json",))
     except Exception:  # noqa: BLE001 – Messung ist Beiwerk
         pass
 
@@ -415,6 +421,18 @@ def series_finish(sid: str, ergebnis: dict | None, fehler: str | None = None) ->
             conn.execute("UPDATE serien SET status = ?, ergebnis = ?, fehler = ? WHERE id = ?",
                          ("fehler" if fehler else "fertig", json.dumps(ergebnis, ensure_ascii=False) if ergebnis else None,
                           fehler, sid))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def series_abort(sid: str, fehler: str = "Von dir gestoppt.") -> None:
+    """Gestoppte Serie: Zwischenergebnis bleibt stehen, nur Status und Grund werden gesetzt."""
+    with _LOCK:
+        conn = connect()
+        try:
+            conn.execute("UPDATE serien SET status = 'abgebrochen', fehler = ? WHERE id = ? AND status = 'laeuft'",
+                         (fehler, sid))
             conn.commit()
         finally:
             conn.close()

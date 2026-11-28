@@ -280,8 +280,9 @@ def export_json(conn: sqlite3.Connection, episode_id: int, voice_list: list | No
             by_id = {s["id"]: s for s in tts.servers()}
             segmente = []
             for index, seg in enumerate(p["segmente"]):
-                parts = regie.teile_fuer_segment(direction, index, by_id.get(seg["server"]) or {}, seg["text"])
-                segmente.append(dict(seg, **regie.sprechfassung(parts, seg["text"])))
+                parts = regie.teile_fuer_segment(direction, index, by_id.get(seg["server"]) or {}, seg["text"],
+                                                 sprecher=seg["sprecher"])
+                segmente += regie.sprechblasen(seg, parts, p["sprecher"], index + 1)  # neue Sprecher: eigene Segmente
         return {
             "folge": ep["release_nr"], "titel": ep["title"], "typ": ep["type"], "minuten": ep["minuten"],
             "quelle": "tts-server", "modus": p["modus"], "sprache": first.get("sprache") or DEFAULT_LANG,

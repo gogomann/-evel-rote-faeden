@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import austausch, audio, chatgpt, libra, regie, tts, daily, vorlage, episodes, genres, profiles, llm, textimport, news, timeline, migrations, providers, pruefstand, quality, runs, service, status, stilprofil, stimmen, szenarien, update, vergleich, worlds
+from . import austausch, audio, chatgpt, fehlerspeicher, libra, regie, tts, daily, vorlage, episodes, genres, profiles, llm, textimport, news, timeline, migrations, providers, pruefstand, quality, runs, service, status, stilprofil, stimmen, szenarien, update, vergleich, worlds
 
 STATIC = Path(__file__).with_name("static")
 FAVICON = STATIC / "favicon"
@@ -57,12 +57,19 @@ def _start_job(slug: str, art: str, ziel: str, fn) -> dict:
         del JOBS[30:]
 
     def run():
+        runs.bind_job(job["id"])
         try:
             message = fn(job["id"])
             job["status"], job["meldung"] = "fertig", message or "Fertig."
+        except runs.Gestoppt:
+            job["status"], job["meldung"] = "abgebrochen", "Von dir gestoppt."
+            if job.get("serie"):
+                quality.series_abort(job["serie"])
         except Exception as exc:  # Fehler sichtbar machen statt verschlucken
             job["status"], job["meldung"] = "fehler", str(exc)[:600]
             traceback.print_exc()
+        finally:
+            runs.release_job()
 
     threading.Thread(target=run, daemon=True).start()
     return job
@@ -425,6 +432,16 @@ def post_quality_reference(req, body):
     return {"gesetzt": quality.set_reference(body.get("modell") or None, body.get("test") or None)}
 
 
+@route("GET", "/api/fehlerspeicher")
+def get_error_memory(req, body):
+    return {"eintraege": fehlerspeicher.liste()}
+
+
+@route("POST", "/api/fehlerspeicher/freigeben")
+def post_error_memory_release(req, body):
+    return {"freigegeben": fehlerspeicher.freigeben(body.get("aufgabe") or None, body.get("modell") or None)}
+
+
 @route("GET", "/api/qualitaet/verlauf")
 def get_quality_history(req, body):
     q = _query(req)
@@ -459,7 +476,30 @@ def get_jobs(req, body):
         state = live.get(job["id"])
         if state:
             job.update(progress=state["progress"], phase=state["phase"], run_id=state["run_id"])
+        if job["status"] == "laeuft" and job.get("serie"):  # Prüfstand/Vergleich: Gesamtschritt statt Teil-Lauf
+            try:
+                step = ((quality.get_series(job["serie"]).get("ergebnis") or {}).get("schritt") or "")
+            except LookupError:
+                step = ""
+            if step:
+                job["phase"] = step
+                m = re.match(r"(\d+)/(\d+)", step)
+                if m and int(m.group(2)):
+                    n, total = int(m.group(1)), int(m.group(2))
+                    job["progress"] = int(100 * (n - 1) / total + (job.get("progress") or 0) / total)
+            job.pop("run_id", None)  # Teil-Läufe liegen in der temporären Prüfwelt, nicht in deiner Welt
+        job["stoppt"] = job["status"] == "laeuft" and runs.stop_requested(job["id"])
     return {"jobs": jobs}
+
+
+@route("POST", r"/api/jobs/(?P<job_id>\d+)/stopp")
+def post_job_stop(req, body, job_id):
+    jid = int(job_id)
+    with JOBS_LOCK:
+        job = next((j for j in JOBS if j["id"] == jid), None)
+    if job is None or job["status"] != "laeuft" or not runs.request_stop(jid):
+        raise HTTPError(409, "Dieser Auftrag läuft nicht mehr.")
+    return {"ok": True}
 
 
 @route("GET", W + "/overview")

@@ -40,6 +40,18 @@ PRESETS = [
      "taboos": "Tod, Verletzungen oder Gewalt im Detail; echte Bedrohung von Kindern oder Tieren; Albträume ohne Auflösung; "
                "Verlassenwerden; Erwachsene, die Kindern schaden.",
      "tone": "Behaglich, verschmitzt, beruhigend am Schluss."},
+    {"name": "Grusel", "age_rating": "ab 16",
+     "description": "Wohliger Schauer für Erwachsene: Das Unheimliche kriecht leise ins Vertraute – ohne Schockeffekte, "
+                    "zum Mitgruseln und trotzdem Einschlafen.",
+     "rules": "Das Unheimliche bleibt lange mehrdeutig: Erklärung oder echtes Phänomen? Atmosphäre, Geräusche, Licht und "
+              "kleine Unstimmigkeiten tragen die Spannung. Erwachsene Figuren mit erwachsenen Ängsten (Verlust, Einsamkeit, "
+              "Kontrolle, Vergangenheit). Phänomene folgen festen Regeln. Am Ende bleibt ein leiser Rest Unsicherheit, aber "
+              "kein Albdruck – die Figuren und der Hörer kommen zur Ruhe.",
+     "tension": "Vertrauter Alltag – erste Unstimmigkeit – wachsendes Unbehagen – Begegnung mit dem Unheimlichen – "
+                "ruhiges Schlussbild mit leisem Nachhall.",
+     "taboos": "Splatter, Folter und ausgewalzte Grausamkeit; Jump-Scares als Selbstzweck; Gewalt gegen Kinder; "
+               "hoffnungsloses, verstörendes Ende; Abwertung von Gruppen.",
+     "tone": "Atmosphärisch, leise, wohlig-unheimlich."},
     {"name": "Abenteuer", "age_rating": "alle",
      "description": "Aufbruch, Reise, Bewährung.",
      "rules": "Klares Ziel, Hindernisse auf dem Weg, Gefährten mit Stärken und Schwächen; Reisezeiten werden eingehalten.",
@@ -65,6 +77,30 @@ PRESETS = [
      "tension": "Mangel – Aufbruch – drei Prüfungen – Wandlung – glückliches Ende.",
      "taboos": "Grausame Strafen im Detail; offenes, beunruhigendes Ende.",
      "tone": "Ruhig, bildhaft, ein wenig feierlich."},
+    {"name": "Liebe", "age_rating": "ab 12",
+     "description": "Treffen, flirten, kennenlernen, verlieben.",
+     "rules": "Die Beziehung wächst aus freiwilliger Nähe, gemeinsamen Entscheidungen und erkennbarer gegenseitiger Achtung. "
+              "Unterschiede in Herkunft, Körper, Kultur, Sprache oder Lebensplanung dürfen Konflikte schaffen, werden aber "
+              "weder exotisiert noch als unüberwindbares Hindernis behandelt. Gefühle ersetzen keine Zustimmung: Nähe, Bindung "
+              "und gemeinsame Zukunftsschritte werden offen ausgehandelt. Konflikte entstehen aus nachvollziehbaren Bedürfnissen, "
+              "Verpflichtungen oder Ängsten und werden durch Zuhören, Handlung und gegebenenfalls ehrliche Trennung bearbeitet.",
+     "tension": "Begegnung – Funke – Annäherung – Hindernis oder Zweifel – Entscheidung füreinander oder ehrlicher Abschied.",
+     "taboos": "Künstlich zurückgehaltene Informationen und vermeidbare Missverständnisse als Hauptkonflikt; Besitzdenken "
+               "oder Kontrolle als Liebesbeweis; Liebe, die eine Figur rettet, ohne dass sie selbst handelt.",
+     "tone": "Herzlich, zugänglich, kompromissbereit."},
+    {"name": "Erotik", "age_rating": "ab 18",
+     "description": "Begehren, Anziehung und Intimität zwischen Erwachsenen – sinnlich, ehrlich und mit Gewicht für die Figuren "
+                    "und ihre Beziehung.",
+     "rules": "Alle Beteiligten sind eindeutig erwachsen. Nähe ist freiwillig; Zustimmung wird erkennbar gegeben und kann "
+              "jederzeit zurückgenommen werden. Spannung entsteht aus Blicken, Berührungen, Gesprächen, Zögern und Vertrauen. "
+              "Intime Szenen werden sinnlich angedeutet; die eigentliche Sexszene wird ausgeblendet oder per Schnitt "
+              "übersprungen, nicht explizit ausgeschrieben. Körperliche Besonderheiten anderer Völker dürfen Teil der "
+              "Anziehung sein, werden aber nicht exotisiert. Nähe hat Folgen für die Beziehung und die weitere Handlung.",
+     "tension": "Begegnung – Anziehung – Annäherung und Zögern – Nähe (ausgeblendet) – Nachklang und Folgen.",
+     "taboos": "Minderjährige oder kindlich wirkende Figuren; fehlende, erzwungene oder erschlichene Zustimmung; "
+               "sexualisierte Gewalt; explizite, pornografische Beschreibungen von Sex und Geschlechtsteilen; "
+               "Abwertung von Körpern oder Gruppen.",
+     "tone": "Sinnlich, warm, erwachsen."},
 ]
 
 

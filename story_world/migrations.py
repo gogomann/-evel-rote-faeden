@@ -20,6 +20,9 @@ Version 12 = Qualität: jeder KI-Aufruf mit Prompt (komprimiert) und Antwort (ai
              (scenario_sets), Überraschungsstufe je Genre und Strang.
 
 Version 18 = Aussprache-Lexikon: Schreibvarianten, Groß-/Kleinschreibung egal, Sprache des Worts, Lautschrift (IPA).
+Version 20 = Genre-Vorlagen nachziehen: neue Vorlagen (z. B. Liebe, Erotik) in bestehende Welten übernehmen;
+             gleichnamige vorhandene Genres bleiben unverändert.
+Version 21 = Genre-Vorlagen nachziehen (Grusel für Erwachsene).
 
 Vor jeder Schemaänderung einer Datei mit Inhalt wird automatisch eine
 Sicherung per SQLite-Online-Backup angelegt.
@@ -33,7 +36,7 @@ from pathlib import Path
 
 from .database import initialize
 
-LATEST_VERSION = 19
+LATEST_VERSION = 21
 
 # Schemaänderungen bestehender Welten seit Programmstart – für den Hinweis in der Oberfläche nach einem Update.
 REPORTS: list = []
@@ -554,6 +557,19 @@ CREATE TABLE IF NOT EXISTS episode_ratings (
 )""")
 
 
+def _sync_genre_presets(connection: sqlite3.Connection) -> None:
+    """Fehlende Genre-Vorlagen als System-Genres ergänzen; vorhandene (gleicher Name) werden nicht angetastet.
+
+    Neue Vorlage in genres.PRESETS? → LATEST_VERSION erhöhen und diese Funktion in der neuen Version aufrufen.
+    """
+    from .genres import PRESETS
+    for g in PRESETS:
+        connection.execute(
+            "INSERT OR IGNORE INTO genres (name, description, rules, tension, taboos, tone, age_rating, created_by) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'system')",
+            (g["name"], g["description"], g["rules"], g["tension"], g["taboos"], g["tone"], g["age_rating"]))
+
+
 def _migrate_to_3(connection: sqlite3.Connection) -> None:
     connection.execute(_V3_TECHNOLOGIES)
     if "perspective_of_episode_id" not in _columns(connection, "episodes"):
@@ -625,6 +641,10 @@ def migrate(connection: sqlite3.Connection, db_path: Path | None = None) -> dict
             _migrate_to_18(connection)
         if version < 19:
             _migrate_to_19(connection)
+        if version < 20:
+            _sync_genre_presets(connection)
+        if version < 21:
+            _sync_genre_presets(connection)
         connection.execute(f"PRAGMA user_version = {LATEST_VERSION}")
         connection.execute("COMMIT")
     except Exception:

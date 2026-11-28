@@ -158,8 +158,58 @@ def einschuebe_task(anzahl: int = 6, hinweis: str = "") -> str:
     )
 
 
-def _extract_json(text: str) -> dict:
-    text = text.strip()
+_DECODER = json.JSONDecoder(strict=False)  # erlaubt Zeilenumbrüche/Tabs mitten in Texten
+
+
+def _repair_json(s: str) -> tuple:
+    """Stufe 1 der Reparatur (Code, ohne KI): typische Formfehler lokaler Modelle beheben.
+    Gibt (Objekt, Liste der Korrekturen) oder (None, Korrekturen), wenn es nicht sicher zu reparieren ist."""
+    fixes = []
+    for _ in range(300):
+        try:
+            data, stop = _DECODER.raw_decode(s)
+        except json.JSONDecodeError as exc:
+            pos, msg = exc.pos, exc.msg
+            if msg == "Expecting ',' delimiter" and s[pos:pos + 1] in ('"', "{", "["):
+                s = s[:pos] + "," + s[pos:]  # zwei Werte ohne Komma dazwischen
+                fixes.append("fehlendes Komma ergänzt")
+                continue
+            if msg == "Expecting ',' delimiter" and s[pos:pos + 1] in ("}", "]"):
+                s = s[:pos] + s[pos + 1:]  # Klammer zu viel oder falsche Klammer
+                fixes.append("überzählige Klammer entfernt")
+                continue
+            if msg in ("Expecting ',' delimiter", "Expecting ':' delimiter"):
+                quote = s.rfind('"', 0, pos)  # Anführungszeichen mitten im Text hat den Text zu früh beendet
+                if quote <= 0 or s[quote - 1] == "\\":
+                    return None, fixes
+                s = s[:quote] + '\\"' + s[quote + 1:]
+                fixes.append("Anführungszeichen im Text maskiert")
+                continue
+            if msg in ("Expecting property name enclosed in double quotes", "Expecting value") \
+                    or msg.startswith("Illegal trailing comma"):
+                k = pos if s[pos:pos + 1] == "," else pos - 1  # ab Python 3.13 zeigt pos direkt auf das Komma
+                while k >= 0 and s[k] in " \t\r\n":
+                    k -= 1
+                if k >= 0 and s[k] == ",":
+                    s = s[:k] + s[k + 1:]
+                    fixes.append("überzähliges Komma entfernt")
+                    continue
+            return None, fixes
+        if not isinstance(data, dict):
+            return None, fixes
+        if s[stop:].strip():
+            fixes.append("Text nach dem JSON-Objekt ignoriert")
+        try:
+            json.loads(s[:stop])
+        except ValueError:
+            fixes.append("Zeilenumbrüche in Texten zugelassen")
+        return data, list(dict.fromkeys(fixes))
+    return None, fixes
+
+
+def _extract_json(text: str, notes: list | None = None) -> dict:
+    """JSON-Objekt aus der Antwort. Was der Code dabei reparieren musste, landet in notes."""
+    text = (text or "").strip()
     if text.startswith("```"):
         text = text.split("\n", 1)[1] if "\n" in text else text
         text = text.rsplit("```", 1)[0]
@@ -169,30 +219,132 @@ def _extract_json(text: str) -> dict:
     try:
         return json.loads(text[start:end + 1])
     except ValueError as exc:
-        raise LLMError(f"Antwort war kein gültiges JSON: {exc}")
+        first = exc
+    data, fixes = _repair_json(text[start:])
+    if data is None:
+        raise LLMError(f"Antwort war kein gültiges JSON: {first}")
+    if notes is not None:
+        notes.extend(fixes)
+    return data
 
 
-def complete(messages: list, aufgabe: str = "standard", run: "runs.Run | None" = None) -> tuple:
+REPAIR_PROMPT = ("Deine Antwort war kein gültiges JSON ({fehler}). Antworte erneut mit genau EINEM vollständigen "
+                 "JSON-Objekt – ohne Text davor oder danach, ohne Kommentare. Anführungszeichen innerhalb von Texten "
+                 "als \\\" schreiben oder „…“ verwenden.")
+
+
+def chain_label(entry) -> str:
+    return f"{entry[0]['name']} · {entry[1]}"
+
+
+def split_chain(task: str, used: str | None, chain: list | None = None) -> tuple:
+    """Teilt die Modellkette der Aufgabe in ([das genutzte Modell], [alle späteren Wahlen])."""
+    full = list(chain) if chain is not None else providers.resolve_chain(task)
+    labels = [chain_label(e) for e in full]
+    if used in labels:
+        i = labels.index(used)
+        return full[i:i + 1], [e for e in full[i + 1:] if chain_label(e) != used]
+    return [], [e for e in full if chain_label(e) != used]
+
+
+def _short(exc) -> str:
+    return str(exc).replace("Antwort war kein gültiges JSON: ", "")[:160]
+
+
+def complete(messages: list, aufgabe: str = "standard", run: "runs.Run | None" = None,
+             chain: list | None = None, **kw) -> tuple:
+    """KI-Aufruf mit JSON-Antwort. Ist die Antwort kaputt, greift immer ein Reparatur-Ablauf:
+    1. Code repariert Formfehler, 2. Korrekturrunde beim selben Modell, 3. nächste Wahl der Modellkette.
+    Erst wenn alles scheitert, gibt es einen Fehler."""
     def log(text, level="info"):
         if run:
             if level == "info":
                 run.reset_text()
             run.step(text, 15 if level == "info" else None, level)
 
-    try:
-        text, used = providers.complete(messages, aufgabe, log=log if run else None,
-                                        on_chunk=run.chunk if run else None,
-                                        record=run.recorder(aufgabe, aufgabe) if run else None)
-    except providers.ProviderError as exc:
-        raise LLMError(str(exc))
-    if run:
-        run.set_response(text, used)
-    try:
-        return _extract_json(text), used
-    except LLMError:
+    def step(text, level):
         if run:
-            run.step("Antwort enthielt kein gültiges JSON", None, "fehler")
-        raise
+            run.step(text, None, level)
+
+    def decide(titel, ausgang, **extra):
+        fn = getattr(run, "decide", None) if run else None
+        if fn:
+            try:
+                fn(runs.TASK_PHASE.get(aufgabe, aufgabe), "korrektur", titel[:300], ausgang=ausgang,
+                   regel="Kaputtes JSON: erst reparieren (Code), dann Korrekturrunde beim selben Modell, "
+                         "dann nächste Wahl der Modellkette.", call_id=getattr(run, "last_call_id", None), **extra)
+            except Exception:  # noqa: BLE001 – Protokoll darf den Lauf nie stören
+                pass
+
+    def ask(msgs, ch):
+        try:
+            text, used = providers.complete(msgs, aufgabe, log=log if run else None,
+                                            on_chunk=run.chunk if run else None,
+                                            record=run.recorder(aufgabe, aufgabe) if run else None,
+                                            chain=ch, **kw)
+        except providers.ProviderError as exc:
+            raise LLMError(str(exc))
+        if run:
+            run.set_response(text, used)
+        return text, used
+
+    def parse(text, used):
+        notes = []
+        data = _extract_json(text, notes)
+        if notes:
+            step("JSON automatisch repariert: " + "; ".join(notes), "warnung")
+            decide(f"JSON von {used} automatisch repariert: " + "; ".join(notes), "eingriff")
+        return data, bool(notes)
+
+    def note(model, value):
+        if run:
+            quality.note(run, "format", aufgabe, model, value, {"schritt": "json"})
+            run.format_notiert = True
+
+    text, used = ask(messages, chain)
+    try:
+        data, repaired = parse(text, used)
+        if repaired:
+            note(used, 0.5)
+        return data, used
+    except LLMError as exc:
+        error = exc
+    same, rest = split_chain(aufgabe, used, chain)
+    tries = []
+    if same:
+        tries.append(("korrektur", messages + [{"role": "assistant", "content": text[:30000]},
+                                               {"role": "user", "content": REPAIR_PROMPT.format(fehler=_short(error))}],
+                      same))
+    tries += [("ausweich", messages, [entry]) for entry in rest]
+    step(f"Antwort enthielt kein gültiges JSON ({_short(error)}) → "
+         + ("Korrekturrunde beim selben Modell" if same else f"nächste Wahl: {chain_label(rest[0])}" if rest
+            else "kein weiteres Modell"), "warnung")
+    decide(f"Kaputtes JSON von {used}: {_short(error)}", "eingriff")
+    for art, msgs, ch in tries:
+        if art == "ausweich":
+            step(f"Ausweichen auf nächste Wahl: {chain_label(ch[0])}", "warnung")
+        try:
+            text2, used2 = ask(msgs, ch)
+            data, repaired = parse(text2, used2)
+        except LLMError as exc:
+            note(chain_label(ch[0]), 0.0)
+            step(("Korrekturrunde" if art == "korrektur" else chain_label(ch[0])) + f" ohne gültiges JSON: {_short(exc)}",
+                 "warnung")
+            error = exc
+            continue
+        if art == "korrektur":
+            note(used2, 0.5)
+            step("JSON nach Korrekturrunde gültig", "ok")
+        else:
+            note(used2, 0.5 if repaired else 1.0)
+            step(f"Gültiges JSON von {used2}", "ok")
+        decide(f"Gültiges JSON nach Reparatur ({used2})", "ok")
+        return data, used2
+    step("Antwort enthielt kein gültiges JSON – Reparatur, Korrekturrunde und Ausweichmodelle ohne Erfolg", "fehler")
+    decide("Kein gültiges JSON – alle Reparaturwege gescheitert", "fehler")
+    raise LLMError(f"Antwort war kein gültiges JSON – auch nicht nach Reparatur, Korrekturrunde und "
+                   f"{len(rest)} Ausweichmodell(en). Unter „Modelle je Aufgabe“ ein weiteres Modell eintragen. "
+                   f"Letzter Fehler: {_short(error)}")
 
 
 def _ops_summary(payload: dict) -> str:
@@ -226,19 +378,38 @@ def propose(conn: sqlite3.Connection, task: str, impulse_id: int | None = None, 
         errors = service.validate_payload(payload)
         first_model = model
         if errors:
+            base = list(messages)
             run.step("Vorschlag ungültig: " + " ".join(errors) + " → Korrekturrunde", 86, "warnung")
             messages += [
                 {"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)},
                 {"role": "user", "content": "Der Vorschlag ist ungültig:\n- " + "\n- ".join(errors)
                  + "\nKorrigiere ihn und antworte erneut nur mit dem JSON-Objekt."},
             ]
-            payload, model = complete(messages, aufgabe, run)
-            errors = service.validate_payload(payload)
+            try:
+                payload, model = complete(messages, aufgabe, run)
+                errors = service.validate_payload(payload)
+            except LLMError as exc:
+                errors = [str(exc)]
             if errors:
                 quality.note(run, "format", aufgabe, first_model, 0.0)
-                raise LLMError("Vorschlag ungültig: " + " ".join(errors))
-            quality.note(run, "format", aufgabe, first_model, 0.5)
-        else:
+                tried = {first_model, model}
+                for entry in [e for e in split_chain(aufgabe, first_model)[1] if chain_label(e) not in tried]:
+                    run.step(f"Auch nach Korrektur ungültig → Ausweichen auf nächste Wahl: {chain_label(entry)}",
+                             None, "warnung")
+                    try:
+                        payload, model = complete(base, aufgabe, run, chain=[entry])
+                        errors = service.validate_payload(payload)
+                    except LLMError as exc:
+                        errors = [str(exc)]
+                    tried.add(chain_label(entry))
+                    quality.note(run, "format", aufgabe, chain_label(entry), 0.0 if errors else 1.0)
+                    if not errors:
+                        break
+                if errors:
+                    raise LLMError("Vorschlag ungültig: " + " ".join(errors))
+            else:
+                quality.note(run, "format", aufgabe, first_model, 0.5)
+        elif not getattr(run, "format_notiert", False):
             quality.note(run, "format", aufgabe, first_model, 1.0)
         run.step(f"Vorschlag geprüft: {_ops_summary(payload)}", 90, "ok")
         proposal_id = service.store_proposal(conn, task, payload, model, impulse_id)

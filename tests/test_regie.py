@@ -177,7 +177,11 @@ class RegieWorldTests(unittest.TestCase):
             sent = json.loads(ki.calls[0][0][1]["content"])
             self.assertEqual([a["art"] for a in sent["absaetze"]], ["erzaehler", "figur", "figur"])
             self.assertEqual(data["segmente"][0], {"stil": "calm",
-                                                   "text": "Iva, 23, sitzt allein im Hangar. [documentary] Die Lampen flackern."})
+                                                   "text": "Iva, 23, sitzt allein im Hangar. [documentary] Die Lampen flackern.",
+                                                   "blasen": [{"sprecher": "Erzähler", "stil": "calm",
+                                                               "text": "Iva, 23, sitzt allein im Hangar."},
+                                                              {"sprecher": "Erzähler", "stil": "documentary",
+                                                               "text": "Die Lampen flackern."}]})
             self.assertEqual(data["segmente"][1]["text"], "<sigh> Na toll. Schon wieder kaputt.")
             self.assertEqual(data["segmente"][2], {"stil": None, "text": None})  # Stil unbekannt, Wortlaut geändert
             self.assertIsNotNone(regie.gueltig(conn, 1))
@@ -371,6 +375,84 @@ class RegieWorldTests(unittest.TestCase):
         meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
         self.assertEqual(meta["segmente"][1]["originaltext"], "Na toll. Schon wieder kaputt.")
         self.assertIn("Na toll. Schon wieder kaputt.", shown)                    # Anzeige/Kanon unverändert
+
+    def test_neue_sprechblase_im_hoerspiel(self):
+        """Sprecher-Tag im Sprechtext: eigene Sprechblase mit eigener Stimme – auch ein Name, den der Folgentext nicht hat."""
+        sid = self._server()
+        with worlds.open_world(self.slug) as conn:
+            tts.set_cast(conn, {"Erzähler": f"{sid}|nina", "Mara": f"{sid}|bob", "Iva": f"{sid}|jon"})
+            tts.set_episode_settings(conn, 1, {"regie": "dezent"})
+            conn.commit()
+            regie.setzen(conn, 1, [{"nr": 1, "text": "Iva sitzt im Hangar. [Mara] „Licht aus!“ Die Lampen flackern."},
+                                   {"nr": 3, "text": "Ich hab's dir gesagt! [Iva] Ja, ja."}])
+            p = tts.plan(conn, 1)
+            self.assertEqual(p["sprecher"]["Mara"]["stimme"], "bob")          # neuer Sprecher in der Besetzung
+            view = regie.ansicht(conn, 1, None)["segmente"]
+            self.assertEqual((view[0]["weitere_sprecher"], view[2]["weitere_sprecher"]), (["Mara"], ["Iva"]))
+            path = tts.render(conn, self.slug, 1, as_mp3=False)
+            take = tts.segment_take(conn, self.slug, 1, 1, neu=True)
+            exp = audio.export_json(conn, 1)
+            shown = conn.execute("SELECT text FROM episodes WHERE id = 1").fetchone()[0]
+        voice = {r["input"]: r["voice"] for r in FakeLibra.requests if "seed" not in r}
+        self.assertEqual(voice["Licht aus!"], "bob")
+        self.assertEqual(voice["Iva sitzt im Hangar."], voice["Die Lampen flackern."])
+        self.assertNotEqual(voice["Ja, ja."], voice["Ich hab's dir gesagt!"])  # Iva spricht mit Ivas Stimme
+        self.assertEqual(voice["Ja, ja."], p["sprecher"]["Iva"]["stimme"])
+        self.assertTrue(all("_sprecher" not in r for r in FakeLibra.requests))  # interne Angabe geht nie an den Server
+        self.assertTrue(any(r["input"] == "Licht aus!" and r["voice"] == "bob" and r.get("seed") == 1
+                            for r in FakeLibra.requests))                       # Take eines Absatzes: auch mit Mara
+        self.assertEqual(take["take"], 1)
+        meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        self.assertEqual([(g["sprecher"], g["text"]) for g in meta["segmente"]][:3],
+                         [("Erzähler", "Iva sitzt im Hangar."), ("Mara", "Licht aus!"),
+                          ("Erzähler", "Die Lampen flackern.")])
+        self.assertEqual(meta["segmente"][1]["stimme"], "bob")
+        self.assertEqual({g.get("absatz") for g in meta["segmente"][:3]}, {1})
+        self.assertEqual([(g["sprecher"], g["text"]) for g in exp["segmente"]][-2:],
+                         [("Ole", "Ich hab's dir gesagt!"), ("Iva", "Ja, ja.")])
+        self.assertNotIn("Mara", shown)                                       # Folgentext bleibt unverändert
+
+    def test_klammern_werden_sprechblasen(self):
+        """[stil] und [Person] im Sprechtext: Python macht daraus eigene Sprechblasen, im Text bleiben nur Geräusche."""
+        self.assertEqual(regie.blasen_aus_text("[tender] Hallo. [documentary] Positionsplan. <sigh> Trennt eure Quellen.",
+                                               "tender", "Lena"),
+                         [{"sprecher": "Lena", "stil": "tender", "text": "Hallo."},
+                          {"sprecher": "Lena", "stil": "documentary", "text": "Positionsplan. <sigh> Trennt eure Quellen."}])
+        self.assertEqual(regie.blasen_aus_text("[warm] Sie nickte. [Mara] [whispering] Der Winkel. [Erzähler] Stille.",
+                                               "calm", "Erzähler"),
+                         [{"sprecher": "Erzähler", "stil": "warm", "text": "Sie nickte."},
+                          {"sprecher": "Mara", "stil": "whispering", "text": "Der Winkel."},
+                          {"sprecher": "Erzähler", "stil": None, "text": "Stille."}])
+        sid = self._server()
+        with worlds.open_world(self.slug) as conn:
+            tts.set_cast(conn, {"Erzähler": f"{sid}|nina", "Mara": f"{sid}|bob"})
+            tts.set_episode_settings(conn, 1, {"regie": "dezent"})
+            conn.commit()
+            # alte Regie mit Klammern im Text: beim Lesen repariert, Vertonung nutzt die Sprechblasen
+            regie._speichern(conn, 1, {"version": regie.VERSION, "hash": regie.text_hash(
+                regie.episodes.get_episode(conn, 1)["segmente"]), "stufe": "dezent", "segmente": [
+                {"stil": "calm", "text": "[calm] Iva, 23, sitzt allein im Hangar. [documentary] <sigh> Die Lampen flackern."},
+                {"stil": None, "text": None}, {"stil": None, "text": None}]})
+            row = regie.ansicht(conn, 1, None)["segmente"][0]
+            self.assertEqual([(b["stil"], b["text"]) for b in row["blasen"]],
+                             [("calm", "Iva, 23, sitzt allein im Hangar."), ("documentary", "<sigh> Die Lampen flackern.")])
+            # Sprechblasen von Hand: neue Person, Klammer im Text wird wieder eine eigene Blase
+            regie.setzen(conn, 1, [{"nr": 2, "blasen": [
+                {"sprecher": "Iva", "stil": "sad", "text": "<sigh> Na toll. [Mara] Licht aus!"}]}])
+            row = regie.ansicht(conn, 1, None)["segmente"][1]
+            self.assertEqual([(b["sprecher"], b["stil"], b["text"]) for b in row["blasen"]],
+                             [("Iva", "sad", "<sigh> Na toll."), ("Mara", None, "Licht aus!")])
+            with self.assertRaises(ValueError):
+                regie.setzen(conn, 1, [{"nr": 2, "blasen": [{"sprecher": "mara", "text": "x"}]}])
+            regie.setzen(conn, 1, [{"nr": 3, "blasen": [{"sprecher": "Ole", "stil": "", "text": "Ich hab's dir gesagt!"}]}])
+            self.assertIsNone(regie.lesen(conn, 1)["segmente"][2]["text"])     # unverändert = keine Regie
+            FakeLibra.requests.clear()
+            tts.render(conn, self.slug, 1, as_mp3=False)
+        sent = [(r["input"], r.get("style"), r["voice"]) for r in FakeLibra.requests if not r["input"].startswith("Folge")]
+        self.assertIn(("Iva, 23, sitzt allein im Hangar.", "calm", "nina"), sent)
+        self.assertIn(("<sigh> Die Lampen flackern.", "documentary", "nina"), sent)
+        self.assertIn(("Licht aus!", None, "bob"), sent)
+        self.assertTrue(all("[" not in t for t, _, _ in sent))                 # keine eckigen Klammern beim Server
 
     def test_ohne_ki_wird_neutral_vertont(self):
         sid = self._server()

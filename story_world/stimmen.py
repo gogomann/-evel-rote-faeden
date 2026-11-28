@@ -562,12 +562,11 @@ def analyze(vid: str) -> dict:
             raise VoiceError("Bitte zuerst beschreiben, wie die Stimme klingen soll.")
         system = ANALYZE_FREE.format(extra=extra, fields=_fields_schema())
         user = "Gewünschter Stil: " + v["beschreibung"]
-    try:
-        text, used = providers.complete([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                        "profil", json_mode=True, max_tokens=3000, temperature=0.4)
-    except providers.ProviderError as exc:
+    try:  # mit Reparatur-Ablauf: Code-Reparatur, Korrekturrunde, nächste Wahl
+        data, used = llm.complete([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                  "profil", json_mode=True, max_tokens=3000, temperature=0.4)
+    except llm.LLMError as exc:
         raise VoiceError(str(exc))
-    data = llm._extract_json(text)
     brief_data = data.get("steckbrief") if isinstance(data, dict) else None
     if not isinstance(brief_data, dict) or not brief_data.get("satzbau"):
         raise VoiceError("Die KI hat keinen brauchbaren Steckbrief geliefert – bitte erneut versuchen.")

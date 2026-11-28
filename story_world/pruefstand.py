@@ -408,6 +408,11 @@ def run_bench(umfang: str = "schnell", modelle: dict | None = None, ballast: str
         quality.close_hints("modellwechsel")
         quality.series_finish(sid, result)
         return result
+    except runs.Gestoppt:
+        result["schritt"] = "abgebrochen"
+        quality.series_update(sid, result)
+        quality.series_abort(sid)
+        raise
     except Exception as exc:
         if result.get("schritt") != "fertig":
             result["schritt"] = "abgebrochen"

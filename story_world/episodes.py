@@ -30,6 +30,63 @@ class EpisodeError(RuntimeError):
 
 # ---------------------------------------------------------------- Textformat
 
+# Sprecher mitten im Absatz: „… sah Lena an: [Andy] „Was sagt er mir?““ – nur wenn wörtliche Rede in Anführungszeichen folgt
+INLINE_SPEAKER_RE = re.compile(r"(?:(?<=\s)|(?<=^))\[([A-ZÄÖÜ][^\]\n]{0,39})\]\s*(?=[„\"»“‚])")
+QUOTE_CLOSE = {"„": "“\"”", "\"": "\"”“", "»": "«", "“": "”\"", "‚": "‘'"}
+
+
+def _is_narrator(speaker: str) -> bool:
+    return speaker.lower() in ("erzähler", "erzaehler", "erzählerin")
+
+
+def _segment(speaker: str, text: str) -> dict:
+    return {"typ": "narrator" if _is_narrator(speaker) else "character", "sprecher": speaker, "text": text.strip()}
+
+
+def _split_dialog(speaker: str, text: str) -> list:
+    """Figurenzeile im Stil „Rede“ sagte sie, „mehr Rede“: Rede bleibt bei der Figur (ohne Anführungszeichen),
+    der Text dazwischen und danach geht an den Erzähler."""
+    out, pos = [], 0
+    while pos < len(text):
+        opener = text[pos]
+        if opener not in QUOTE_CLOSE:
+            nxt = min((i for i in (text.find(q, pos) for q in QUOTE_CLOSE) if i >= 0), default=len(text))
+            out.append((NARRATOR, text[pos:nxt]))
+            pos = nxt
+            continue
+        end = min((i for i in (text.find(c, pos + 1) for c in QUOTE_CLOSE[opener]) if i >= 0), default=-1)
+        if end < 0:  # nicht geschlossen: Rest gehört der Figur
+            out.append((speaker, text[pos + 1:]))
+            break
+        out.append((speaker, text[pos + 1:end]))
+        pos = end + 1
+    return [_segment(s, t) for s, t in out if t.strip(" ,;:–-")]
+
+
+def _split_inline(seg: dict) -> list:
+    """Teilt einen Absatz an Sprecher-Tags mitten im Text und trennt wörtliche Rede vom Erzähltext."""
+    text = seg["text"]
+    chunks, last, speaker = [], 0, seg["sprecher"]
+    for match in INLINE_SPEAKER_RE.finditer(text):
+        chunks.append((speaker, text[last:match.start()]))
+        speaker, last = match.group(1).strip(), match.end()
+    chunks.append((speaker, text[last:]))
+    if len(chunks) == 1 and (seg["typ"] == "narrator" or text[:1] not in QUOTE_CLOSE):
+        return [seg]  # sauber formatiert: nichts ändern
+    out = []
+    for name, part in chunks:
+        part = part.strip()
+        if not part:
+            continue
+        if not _is_narrator(name) and part[:1] in QUOTE_CLOSE:
+            out += _split_dialog(name, part)
+        else:
+            out.append(_segment(name, part))
+    if len(out) == 1 and out[0]["sprecher"] == seg["sprecher"]:
+        return [seg]  # nur eine Rede ohne Erzähltext: Absatz bleibt unverändert (Regie und Takes bleiben gültig)
+    return out
+
+
 def parse_segments(text: str) -> list:
     segments = []
     for raw in (text or "").splitlines():
@@ -38,14 +95,12 @@ def parse_segments(text: str) -> list:
             continue
         match = SEGMENT_RE.match(line)
         if match:
-            speaker = match.group(1).strip()
-            segments.append({"typ": "narrator" if speaker.lower() in ("erzähler", "erzaehler", "erzählerin") else "character",
-                             "sprecher": speaker, "text": match.group(2).strip()})
+            segments.append(_segment(match.group(1).strip(), match.group(2)))
         elif segments:
             segments[-1]["text"] = (segments[-1]["text"] + " " + line).strip()
         else:
-            segments.append({"typ": "narrator", "sprecher": NARRATOR, "text": line})
-    return [s for s in segments if s["text"]]
+            segments.append(_segment(NARRATOR, line))
+    return [s for seg in segments if seg["text"] for s in _split_inline(seg) if s["text"]]
 
 
 def word_count(text: str) -> int:
@@ -236,14 +291,31 @@ def _ask(run: runs.Run, messages: list, task: str, json_mode: bool, low: int, hi
     return text
 
 
-def _ask_json(run, messages, task, low, high, expected, label, validate, chain=None, **kw) -> dict:
-    """JSON-Antwort mit einer Korrekturrunde. Wie es lief, landet in der Qualitätsmessung (Format-Treue)."""
-    text = _ask(run, messages, task, True, low, high, expected, label, chain=chain, **kw)
+def _parse_json(run, text: str, task: str, label: str, validate) -> tuple:
+    """(Daten, Fehler). Formfehler repariert der Code selbst – das wird protokolliert."""
+    notes = []
     try:
-        data = llm._extract_json(text)
+        data = llm._extract_json(text, notes)
         errors = validate(data)
     except llm.LLMError as exc:
-        data, errors = None, [str(exc)]
+        return None, [str(exc)], False
+    if notes and not errors:
+        run.step(f"{label}: JSON automatisch repariert ({'; '.join(notes)})", None, "warnung")
+        _ev(run, _phase(task), "korrektur", f"{label}: JSON automatisch repariert",
+            regel="Formfehler im JSON (Anführungszeichen, Kommas, Text danach) behebt der Code ohne KI.",
+            ergebnis={"korrekturen": notes, "modell": run.model_used}, ausgang="eingriff",
+            call_id=getattr(run, "last_call_id", None))
+    return data, errors, bool(notes)
+
+
+def _ask_json(run, messages, task, low, high, expected, label, validate, chain=None, **kw) -> dict:
+    """JSON-Antwort mit Reparatur-Ablauf: Code-Reparatur, eine Korrekturrunde, danach die nächste Wahl der
+    Modellkette. Wie es lief, landet in der Qualitätsmessung (Format-Treue)."""
+    text = _ask(run, messages, task, True, low, high, expected, label, chain=chain, **kw)
+    data, errors, repaired = _parse_json(run, text, task, label, validate)
+    if not errors and repaired:
+        _note_format(run, task, label, run.model_used, 0.5)
+        return data
     if errors:
         first_model = run.model_used
         run.step(f"{label}: Antwort unvollständig ({'; '.join(errors)}) → Korrekturrunde", None, "warnung")
@@ -251,21 +323,40 @@ def _ask_json(run, messages, task, low, high, expected, label, validate, chain=N
             regel="Die Antwort muss gültiges JSON mit allen Pflichtfeldern sein. Eine Korrekturrunde ist erlaubt.",
             ergebnis={"fehler": errors[:8], "modell": first_model}, ausgang="eingriff",
             call_id=getattr(run, "last_call_id", None))
-        messages = messages + [{"role": "assistant", "content": text},
-                               {"role": "user", "content": "Fehler: " + "; ".join(errors)
-                                + "\nAntworte erneut, nur mit dem korrigierten JSON-Objekt."}]
-        text = _ask(run, messages, task, True, low, high, expected, label, chain=chain, **kw)
-        try:
-            data = llm._extract_json(text)
-            errors = validate(data)
-        except llm.LLMError as exc:
-            data, errors = None, [str(exc)]
+        corr_messages = messages + [{"role": "assistant", "content": text},
+                                    {"role": "user", "content": "Fehler: " + "; ".join(errors)
+                                     + "\nAntworte erneut, nur mit dem korrigierten JSON-Objekt."}]
+        text = _ask(run, corr_messages, task, True, low, high, expected, label, chain=chain, **kw)
+        data, errors, _ = _parse_json(run, text, task, label, validate)
+        if errors:
+            _note_format(run, task, label, first_model, 0.0)
+            full = chain if chain is not None else getattr(run, "chains", {}).get(task)
+            tried = {first_model, run.model_used}
+            for entry in [e for e in llm.split_chain(task, first_model, full)[1] if llm.chain_label(e) not in tried]:
+                other = llm.chain_label(entry)
+                tried.add(other)
+                run.step(f"{label}: auch nach Korrektur ungültig → Ausweichen auf nächste Wahl: {other}", None, "warnung")
+                _ev(run, _phase(task), "ersatzmodell", f"{label}: auch nach Korrektur ungültig → {other}",
+                    regel="Bleibt die Antwort nach der Korrekturrunde ungültig, übernimmt die nächste Wahl der Modellkette.",
+                    ergebnis={"fehler": errors[:8], "modell": first_model}, ausgang="eingriff",
+                    call_id=getattr(run, "last_call_id", None))
+                try:  # Ausweichmodell bekommt den ursprünglichen Auftrag
+                    text = _ask(run, messages, task, True, low, high, expected, label, chain=[entry], **kw)
+                except EpisodeError as exc:
+                    run.step(f"{label}: {other} fehlgeschlagen: {exc}", None, "warnung")
+                    continue
+                data, errors, repaired = _parse_json(run, text, task, label, validate)
+                _note_format(run, task, label, run.model_used, 0.0 if errors else 0.5 if repaired else 1.0)
+                if not errors:
+                    _ev(run, _phase(task), "korrektur", f"{label}: mit {other} gültig", ausgang="ok",
+                        call_id=getattr(run, "last_call_id", None))
+                    return data
         if errors:
             run.set_response(text, run.model_used or "")  # Rohantwort bleibt für die Fehlersuche erhalten
-            _note_format(run, task, label, first_model, 0.0)
-            _ev(run, _phase(task), "korrektur", f"{label}: auch nach Korrektur ungültig – Abbruch",
+            _ev(run, _phase(task), "korrektur", f"{label}: auch nach Korrektur und Ausweichmodellen ungültig – Abbruch",
                 ergebnis={"fehler": errors[:8]}, ausgang="fehler", call_id=getattr(run, "last_call_id", None))
-            raise EpisodeError(f"{label}: {'; '.join(errors)}")
+            raise EpisodeError(f"{label}: {'; '.join(errors)} – auch nach Korrekturrunde und Ausweichmodellen. "
+                               "Unter „Modelle je Aufgabe“ ein weiteres Modell eintragen.")
         _note_format(run, task, label, first_model, 0.5)
         _ev(run, _phase(task), "korrektur", f"{label}: nach Korrektur gültig", ausgang="ok",
             call_id=getattr(run, "last_call_id", None))
@@ -872,7 +963,8 @@ def _edit(run, chapter_text, issues, index, total, low, high, extra: str = "") -
                 {"role": "user", "content": f"KORREKTUREN FÜR DIESES KAPITEL:\n{fixes}\n\nKAPITEL:\n{chapter_text}"}]
     words = word_count(chapter_text)
     label = f"Lektor, Kapitel {index + 1}/{total}"
-    chain = (getattr(run, "chains", {}).get("lektor") or providers.resolve_chain("lektor"))[:1]  # immer dasselbe Modell
+    chain = providers.ordered_chain("lektor", getattr(run, "chains", {}).get("lektor")
+                                    or providers.resolve_chain("lektor"))[:1]  # immer dasselbe Modell, bekannte Fehler zuletzt
     edited = normalize(_ask(run, messages, "lektor", False, low, high, len(chapter_text), label,
                             max_tokens=max(4000, int(words * 2.8)), chain=chain))
     if word_count(edited) < words * 0.7:

@@ -817,6 +817,17 @@ def _split_ref(ref: str) -> tuple:
     return sid, voice
 
 
+def _rollen(conn: sqlite3.Connection, episode_id: int, segments: list) -> list:
+    """Alle Sprecher der Folge: die des Folgentexts und die, die im Hörspiel-Sprechtext neu auftauchen ([Lena] …)."""
+    from . import regie
+    rollen = [{"sprecher": s["sprecher"], "typ": s["typ"]} for s in segments]
+    data = regie.gueltig(conn, episode_id, segments)
+    for entry in (data or {}).get("segmente") or []:
+        for name in regie.sprecher_im_text((entry or {}).get("text")):
+            rollen.append({"sprecher": name, "typ": "narrator" if episodes._is_narrator(name) else "character"})
+    return rollen
+
+
 def plan(conn: sqlite3.Connection, episode_id: int, cfg: dict | None = None) -> dict:
     """Wer spricht was mit welcher Stimme. Figuren ohne Besetzung bekommen reihum Stimmen vom Server des Erzählers
     (gleiche Sprache, ohne bereits vergebene Stimmen)."""
@@ -833,10 +844,11 @@ def plan(conn: sqlite3.Connection, episode_id: int, cfg: dict | None = None) -> 
         return (sid, voice) if sid in by_id and voice else None
 
     narrator = usable(besetzung.get(episodes.NARRATOR))
+    rollen = _rollen(conn, episode_id, ep["segmente"])
     assigned: dict = {}
     if settings["modus"] == "hoerbuch":
         single = usable(settings["stimme"]) or narrator
-        for seg in ep["segmente"]:
+        for seg in rollen:
             if seg["sprecher"] not in assigned:
                 assigned[seg["sprecher"]] = (single, "folge" if usable(settings["stimme"]) else "besetzung")
     else:
@@ -849,7 +861,7 @@ def plan(conn: sqlite3.Connection, episode_id: int, cfg: dict | None = None) -> 
                     if (server["id"], v["id"]) not in taken and v["id"] != "default"
                     and (not lang or not v.get("sprache") or v["sprache"].split("-")[0] == lang.split("-")[0])]
         turn = 0
-        for seg in ep["segmente"]:
+        for seg in rollen:
             speaker = seg["sprecher"]
             if speaker in assigned:
                 continue
@@ -983,15 +995,27 @@ def speak_single(segments: list, ref: str, target: Path, words: list | None = No
             "stuecke": pieces, "abtastrate": rate}
 
 
-def _segment_pieces(s: dict, parts: list, words: list) -> list:
-    """Teile eines Absatzes → [(Stücke ≤ max_zeichen, Zusatzfelder)]; Tags überstehen Lexikon und Zerlegen."""
+def _segment_pieces(s: dict, parts: list, words: list, seg: dict | None = None, p: dict | None = None,
+                    by_id: dict | None = None) -> list:
+    """Teile eines Absatzes → [(Stücke ≤ max_zeichen, Zusatzfelder, Segment)]; Tags überstehen Lexikon und Zerlegen.
+    Ein Teil mit eigenem Sprecher ([Lena] im Sprechtext) bekommt dessen Stimme (Segment mit dessen Server/Stimme)."""
     from . import audio, regie
-    limit = int(s.get("max_zeichen") or DEFAULT_MAX_CHARS)
     out = []
     for text, extra in parts:
-        chunks = chunk_text(audio.apply_lexicon(regie.schuetzen(text), words, s.get("typ") in SSML_TYPES), limit)
-        out.append(([regie.zurueck(c) for c in chunks], extra))
-    return out
+        extra = dict(extra)
+        who = extra.pop("_sprecher", None)
+        server, owner = s, seg
+        if who and seg is not None and p and who in p["sprecher"] and p["sprecher"][who].get("server") and by_id:
+            voice = p["sprecher"][who]
+            owner = dict(seg, sprecher=who, typ="narrator" if episodes._is_narrator(who) else "character",
+                         server=voice["server"], stimme=voice["stimme"], sprache=voice["sprache"])
+            server = by_id[voice["server"]]
+            if server is not s:
+                text, extra = regie.fuer_server(text, extra, server)
+        limit = int(server.get("max_zeichen") or DEFAULT_MAX_CHARS)
+        chunks = chunk_text(audio.apply_lexicon(regie.schuetzen(text), words, server.get("typ") in SSML_TYPES), limit)
+        out.append(([regie.zurueck(c) for c in chunks if c.strip()], extra, owner))
+    return [x for x in out if x[0]]
 
 
 TEILE = "_teile"
@@ -1053,11 +1077,13 @@ def segment_take(conn: sqlite3.Connection, slug: str, episode_id: int, nr: int, 
     use = chosen if take is None else int(take)
     if use not in all_takes:
         raise ValueError(f"Absatz {nr}: Take {use + 1} gibt es nicht.")
-    parts = regie.teile_fuer_segment(data, int(nr) - 1, s, seg["text"], nur_take=stufe == "aus", take=use)
-    pieces = _segment_pieces(s, parts, audio.lexicon(conn))
+    parts = regie.teile_fuer_segment(data, int(nr) - 1, s, seg["text"], nur_take=stufe == "aus", take=use,
+                                     sprecher=seg["sprecher"])
+    pieces = _segment_pieces(s, parts, audio.lexicon(conn), seg, p, by_id)
     cache = output_dir(slug) / "_tts_cache"
     cache.mkdir(parents=True, exist_ok=True)
-    ident = hashlib.sha1(json.dumps([s["base_url"], s.get("modell"), seg["stimme"], seg["sprache"], pieces],
+    ident = hashlib.sha1(json.dumps([s["base_url"], s.get("modell"), seg["stimme"], seg["sprache"],
+                                     [(c, e) if o is seg else (c, e, o["server"], o["stimme"]) for c, e, o in pieces]],
                                     ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:10]
     target = output_dir(slug) / TEILE / str(int(episode_id)) / f"{int(nr):04d}-t{use}-{ident}.wav"
     rate, frames = None, 0
@@ -1066,9 +1092,10 @@ def segment_take(conn: sqlite3.Connection, slug: str, episode_id: int, nr: int, 
         partial = target.with_suffix(".teil.wav")
         writer = None
         try:
-            for chunks, extra in pieces:
+            for chunks, extra, owner in pieces:
                 for chunk in chunks:
-                    src, samples = decode_wav(_cached_chunk(cache, s, chunk, seg["stimme"], seg["sprache"], speak, extra))
+                    src, samples = decode_wav(_cached_chunk(cache, by_id[owner["server"]], chunk, owner["stimme"],
+                                                            owner["sprache"], speak, extra))
                     if writer is None:
                         rate = src
                         writer = wave.open(str(partial), "wb")
@@ -1158,12 +1185,12 @@ def _render(conn: sqlite3.Connection, slug: str, episode_id: int, job_id: int | 
     items, spoken_segments = [], []  # items: (Segment, Stücke, Zusatzfelder, erster Teil des Absatzes?)
     for n, seg in enumerate([intro] + p["segmente"]):
         s = by_id[seg["server"]]
-        parts = regie.teile_fuer_segment(takes, n - 1, s, seg["text"], nur_take=direction is None) if n \
-            else [(seg["text"], {})]
-        if n:  # fürs Begleit-JSON: Text mit Geräusch-Tags und Stil, so wie gesprochen
-            spoken_segments.append(dict(seg, **regie.sprechfassung(parts, seg["text"])))
-        for k, (chunks, extra) in enumerate(_segment_pieces(s, parts, words)):
-            items.append((seg, chunks, extra, k == 0))
+        parts = regie.teile_fuer_segment(takes, n - 1, s, seg["text"], nur_take=direction is None,
+                                         sprecher=seg["sprecher"]) if n else [(seg["text"], {})]
+        if n:  # fürs Begleit-JSON: Text mit Geräusch-Tags und Stil, so wie gesprochen; neue Sprecher als eigene Segmente
+            spoken_segments += regie.sprechblasen(seg, parts, p["sprecher"], n)
+        for k, (chunks, extra, owner) in enumerate(_segment_pieces(s, parts, words, seg, p, by_id)):
+            items.append((owner, chunks, extra, k == 0))
     total = sum(len(c) for _, c, _, _ in items) or 1
     conn.commit()  # Protokoll schreibt über eine eigene Verbindung
     run = runs.Run(conn, "Hörbuch (TTS-Server)", f"Folge {p['folge']}: {p['titel'] or ''}", "audio",
@@ -1191,7 +1218,7 @@ def _render(conn: sqlite3.Connection, slug: str, episode_id: int, job_id: int | 
             for seg, chunks, extra, first in items:
                 s = by_id[seg["server"]]
                 if writer is not None and previous is not None:
-                    if not first:  # Stilwechsel im selben Absatz: nur kurze Pause
+                    if not first and seg["sprecher"] == previous:  # Stilwechsel im selben Absatz: nur kurze Pause
                         pause = PAUSE_CHUNK
                     else:
                         pause = PAUSE_SEGMENT_SAME if seg["sprecher"] == previous else PAUSE_SEGMENT_CHANGE

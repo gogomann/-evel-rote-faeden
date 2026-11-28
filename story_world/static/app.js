@@ -1079,6 +1079,20 @@ VIEWS.mensch = async (el) => {
 
 const bar = (status, progress, small) => `<div class="bar ${status} ${small ? "small" : ""}"><span style="width:${status === "laeuft" ? Math.max(progress, 4) : progress}%"></span></div>`;
 const fmtSec = (s) => (s == null ? "" : s < 60 ? `${s.toFixed ? s.toFixed(1) : s} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`);
+const QJOB = (j) => j.art === "Prüfstand" || j.art === "Modellvergleich";  // app-weit, nicht an eine Welt gebunden
+const stopBtn = (jobId, stoppt) => (jobId ? `<button class="ghost small" data-stop="${esc(jobId)}" ${stoppt ? "disabled" : ""}
+  title="Auftrag abbrechen – Bisheriges bleibt im Protokoll">${stoppt ? "wird gestoppt …" : "■ Stoppen"}</button>` : "");
+function bindStop(el) {
+  el.querySelectorAll("[data-stop]").forEach((b) => (b.onclick = (e) => {
+    e.stopPropagation();
+    if (!confirm("Diesen KI-Auftrag stoppen? Was bisher entstanden ist, bleibt im Protokoll.")) return;
+    guard(async () => {
+      await api(`/api/jobs/${b.dataset.stop}/stopp`, { method: "POST", body: {} });
+      b.disabled = true; b.textContent = "wird gestoppt …";
+      toast("Wird gestoppt – eine Antwort, die gerade unterwegs ist, wird noch abgewartet.");
+    });
+  }));
+}
 
 // ------------------------------------------------------------ Schreibstil (Stimmen = virtueller Autor)
 
@@ -1366,15 +1380,28 @@ function sliderWord(spec, val) {
 
 VIEWS.laeufe = async (el) => {
   if (S.runId) return runDetail(el, S.runId);
-  const { laeufe } = await api(W("/runs"));
+  const [{ laeufe }, { jobs }] = await Promise.all([api(W("/runs")), api("/api/jobs").catch(() => ({ jobs: [] }))]);
+  const qjobs = jobs.filter(QJOB);
   el.innerHTML = `<h2>KI-Läufe</h2><p class="muted">Jeder Auftrag an die KI mit Fortschritt, Weg und Ergebnis – dauerhaft gespeichert.</p>
-    <div class="card">${laeufe.length ? `<table><tr><th>Start (UTC)</th><th>Art</th><th>Ziel</th><th>Status</th><th style="width:28%">Fortschritt</th><th>Modell</th></tr>
+    <div class="card">${laeufe.length ? `<table><tr><th>Start (UTC)</th><th>Art</th><th>Ziel</th><th>Status</th><th style="width:28%">Fortschritt</th><th>Modell</th><th></th></tr>
     ${laeufe.map((r) => `<tr class="click" data-run="${r.id}"><td class="small">${esc(r.started_at)}</td><td>${esc(r.art)}</td>
       <td>${esc(r.ziel || "")}</td><td>${chip(r.status)}</td>
       <td>${bar(r.status, r.progress, true)}<div class="small muted">${r.status === "laeuft" ? esc(r.phase || "") : fmtSec(r.duration)}</div></td>
-      <td class="small">${esc(r.model || "")}</td></tr>`).join("")}</table>` : '<div class="empty">Noch keine KI-Läufe.</div>'}</div>`;
+      <td class="small">${esc(r.model || "")}</td><td>${r.status === "laeuft" ? stopBtn(r.job_id, r.stoppt) : ""}</td></tr>`).join("")}</table>` : '<div class="empty">Noch keine KI-Läufe.</div>'}</div>
+    <h3>Qualität der Modelle – Prüfstand &amp; Vergleiche</h3>
+    <div class="card">${qjobs.length ? `<table><tr><th>Start</th><th>Art</th><th>Ziel</th><th>Status</th><th style="width:28%">Fortschritt</th><th></th></tr>
+    ${qjobs.map((j) => `<tr class="${j.serie ? "click" : ""}" data-serie="${esc(j.serie || "")}"><td class="small">${esc(j.start)}</td><td>${esc(j.art)}</td>
+      <td>${esc(j.ziel || "")}</td><td>${chip(j.status)}</td>
+      <td>${bar(j.status, j.status === "fertig" ? 100 : j.progress || 0, true)}<div class="small muted">${esc(j.status === "laeuft" ? (j.stoppt ? "wird gestoppt …" : j.phase || "") : j.meldung || "")}</div></td>
+      <td>${j.status === "laeuft" ? stopBtn(j.id, j.stoppt) : ""}</td></tr>`).join("")}</table>`
+      : '<div class="empty">Seit dem Start von Story World kein Prüfstand und kein Vergleich.</div>'}
+      <p class="small muted">Gilt für alle Welten. Messwerte und frühere Läufe: <a href="#" id="l-q">Qualität der Modelle →</a></p></div>`;
   el.querySelectorAll("[data-run]").forEach((tr) => (tr.onclick = () => { S.runId = Number(tr.dataset.run); render(); }));
-  if (laeufe.some((r) => r.status === "laeuft")) scheduleRefresh(() => S.view === "laeufe" && !S.runId && render());
+  el.querySelectorAll("[data-serie]").forEach((tr) => tr.dataset.serie && (tr.onclick = () => showSeries(tr.dataset.serie)));
+  $("#l-q").onclick = (e) => { e.preventDefault(); openSettings("qualitaet"); };
+  bindStop(el);
+  if (laeufe.some((r) => r.status === "laeuft") || qjobs.some((j) => j.status === "laeuft"))
+    scheduleRefresh(() => S.view === "laeufe" && !S.runId && !$("#modal-box").innerHTML && render());
 };
 
 let refreshTimer = null;
@@ -1389,7 +1416,8 @@ async function runDetail(el, id) {
   const r = await api(W(`/runs/${id}`));
   const v = r.vorschlag;
   el.innerHTML = `<div class="stack"><div class="row"><button class="ghost" id="r-back">← Alle Läufe</button>
-      <h2 style="margin:0">${esc(r.art)}${r.ziel ? ": " + esc(r.ziel) : ""}</h2>${chip(r.status)}</div>
+      <h2 style="margin:0">${esc(r.art)}${r.ziel ? ": " + esc(r.ziel) : ""}</h2>${chip(r.status)}
+      <span id="r-stop">${r.status === "laeuft" ? stopBtn(r.job_id, r.stoppt) : ""}</span></div>
     <div class="card stack"><div class="row spread"><span id="r-phase">${esc(r.status === "laeuft" ? r.phase || "" : r.status === "fertig" ? "Abgeschlossen" : r.error || r.status)}</span>
       <span class="small muted" id="r-meta">${esc(r.model || "")} · Start ${esc(r.started_at)} UTC${r.duration ? " · " + fmtSec(r.duration) : ""}</span></div>
       <div id="r-bar">${bar(r.status, r.progress)}</div></div>
@@ -1414,6 +1442,7 @@ async function runDetail(el, id) {
   el.querySelectorAll("[data-cmp]").forEach((b) => (b.onclick = () => compareDialog(r.aufrufe.find((c) => String(c.id) === b.dataset.cmp))));
   bindResult();
   bindTrace();
+  bindStop(el);
   if (r.status === "laeuft") scheduleRefresh(() => liveUpdate(id));
 }
 
@@ -1542,6 +1571,8 @@ async function liveUpdate(id) {
   $("#r-bar").innerHTML = bar(r.status, r.progress);
   $("#r-phase").textContent = r.status === "laeuft" ? r.phase || "" : r.status === "fertig" ? "Abgeschlossen" : r.error || r.status;
   $("#r-steps").innerHTML = stepsHtml(r.steps);
+  if ($("#r-stop") && !$("#r-stop [data-stop][disabled]")) { $("#r-stop").innerHTML = r.status === "laeuft" ? stopBtn(r.job_id, r.stoppt) : ""; bindStop($("#r-stop")); }
+  if ($("#r-stop") && r.status !== "laeuft") $("#r-stop").innerHTML = "";
   const reading = [...document.querySelectorAll("#r-trace .qa")].some((q) => q.innerHTML.trim());
   if ($("#r-trace") && !reading) { $("#r-trace").innerHTML = traceHtml(r.nachvollzug, r.status); bindTrace(); }
   const live = $("#r-live");
@@ -1990,7 +2021,11 @@ const readPicks = (root, prefix) => [...root.querySelectorAll(`.slot[data-pick^=
 
 SUB.qualitaet = async (el) => {
   S.settings = await api("/api/settings");
-  const q = await api("/api/qualitaet");
+  const [q, { jobs }, { eintraege: fs }] = await Promise.all([api("/api/qualitaet"), api("/api/jobs").catch(() => ({ jobs: [] })),
+    api("/api/fehlerspeicher").catch(() => ({ eintraege: [] }))]);
+  const fsBlocked = fs.filter((f) => f.gesperrt);
+  const taskLabel = (a) => (S.settings.tasks.find((t) => t.id === a) || { label: a }).label;
+  const benchJob = jobs.find((j) => j.status === "laeuft" && j.art === "Prüfstand");
   S.qtests = Object.fromEntries(q.tests.map((t) => [t.id, t.label]));
   const running = q.serien.filter((x) => x.status === "laeuft");
   const tasksOf = (m) => m.aufgaben.map((a) => (S.settings.tasks.find((t) => t.id === a) || { label: a }).label).join(", ");
@@ -2014,7 +2049,7 @@ SUB.qualitaet = async (el) => {
         <button class="ghost expert" data-bench="voll" ${running.length ? "disabled" : ""}>Voll prüfen</button></div></div>
       <div class="small muted">Schnell: Fallen für den Prüfer, Fehlalarme, Archivar (3 KI-Aufrufe je Modell). Voll: zusätzlich Planer, Autor,
         Qualitäts-Richter und Bewerter (≈ 8 Aufrufe je Modell). Ohne Auswahl wird die 1. Wahl jeder Aufgabe geprüft.</div>
-      ${running.length ? `<div class="note small">⏳ ${esc(running[0].titel)} läuft: ${esc((running[0].ergebnis || {}).schritt || "")}</div>` : ""}
+      ${running.length ? `<div class="note small row spread"><span>⏳ ${esc(running[0].titel)} läuft: ${esc((running[0].ergebnis || {}).schritt || "")}</span>${benchJob ? stopBtn(benchJob.id, benchJob.stoppt) : ""}</div>` : ""}
       <details class="expert"><summary>Einstellungen für den Prüfstand und Modelle gegeneinander</summary><div class="form stack" style="margin-top:10px">
         <div class="row"><div class="field"><label>Ballast (echte Welt als Kontext)</label><select id="b-ballast"><option value="">ohne – kleine Prüfwelt</option>
           ${q.welten.map((w) => `<option value="${esc(w.slug)}">${esc(w.name || w.slug)}</option>`).join("")}</select></div>
@@ -2031,6 +2066,15 @@ SUB.qualitaet = async (el) => {
           <button class="ghost" id="q-save">Speichern</button></div>
         <p class="small muted">Läuft, solange Story World geöffnet ist${q.einstellungen.letzter ? ` · zuletzt ${esc(q.einstellungen.letzter)}` : ""}. Kostet je Lauf die oben genannten Aufrufe.</p>
       </div></details></div>
+    <details class="card ${fsBlocked.length ? "" : "expert"}" ${fsBlocked.length ? "open" : ""}><summary>Fehlerspeicher – ${fsBlocked.length
+      ? `${fsBlocked.length} Modell${fsBlocked.length === 1 ? "" : "e"} vorübergehend ans Ende gestellt` : "keine Sperren"}</summary>
+      <p class="small muted">Scheitert ein Modell bei einer Aufgabe wiederholt (Endlosschleife, kein gültiges JSON, zu langsam …), kommt
+        dort für eine Weile gleich die nächste Wahl dran. Ein Erfolg hebt die Sperre auf; ohne andere Wahl wird das Modell trotzdem benutzt.</p>
+      ${fs.length ? `<table class="qtable"><tr><th>Aufgabe</th><th>Modell</th><th>Fehler</th><th>in Folge / gesamt</th><th>zuletzt</th><th>ans Ende bis</th><th></th></tr>
+        ${fs.map((f) => `<tr title="${esc(f.text || "")}"><td>${esc(taskLabel(f.aufgabe))}</td><td class="small">${esc(f.modell)}</td><td>${esc(f.grund)}</td>
+          <td class="small">${f.serie} / ${f.anzahl}</td><td class="small">${esc(f.zuletzt_text)}</td><td class="small">${f.gesperrt ? `<b>${esc(f.bis_text)}</b>` : "–"}</td>
+          <td>${f.gesperrt ? `<button class="ghost small" data-fs-a="${esc(f.aufgabe)}" data-fs-m="${esc(f.modell)}">freigeben</button>` : ""}</td></tr>`).join("")}</table>`
+        : '<div class="muted small">Noch keine Fehler gemerkt.</div>'}</details>
     ${q.modelle.length ? q.modelle.map(card).join("") : `<div class="card empty">Noch keine Messwerte. Sie entstehen mit jeder Folge – oder sofort mit „Schnell prüfen“.</div>`}
     <details class="card expert"><summary>Letzte Prüfstand-Läufe und Vergleiche (${q.serien.length})</summary>
       <table class="qtable">${q.serien.map((x) => `<tr class="click" data-serie="${esc(x.id)}"><td class="small">${esc(x.zeit)}</td><td>${esc(x.art)}</td>
@@ -2039,6 +2083,10 @@ SUB.qualitaet = async (el) => {
       `<tr><td class="small muted">${esc(t.nr)}</td><td><b>${esc(t.label)}</b> <span class="small muted">${esc(t.art)}</span></td><td class="small">${esc(t.kurz)}</td></tr>`).join("")}</table>
       <p class="small muted">Messwerte liegen app-weit in <code>${esc(q.datei)}</code>.</p></details>`;
   bindPickers(el);
+  bindStop(el);
+  el.querySelectorAll("[data-fs-a]").forEach((b) => (b.onclick = () => guard(async () => {
+    await api("/api/fehlerspeicher/freigeben", { method: "POST", body: { aufgabe: b.dataset.fsA, modell: b.dataset.fsM } });
+    toast("Freigegeben – das Modell steht wieder an seinem Platz.", "ok"); render(); })));
   el.querySelectorAll("[data-done]").forEach((b) => (b.onclick = () => guard(async () => {
     await api("/api/qualitaet/hinweise/erledigt", { method: "POST", body: { art: b.dataset.done } }); render(); })));
   el.querySelectorAll("[data-ref]").forEach((b) => (b.onclick = () => guard(async () => {
@@ -2763,14 +2811,15 @@ async function checkJobs() {
   ind.innerHTML = running.map((j) => `<span title="${esc(j.phase || "")}">${esc(j.ziel)} · ${j.progress || 0}%</span>
     <span class="mini-bar"><span style="width:${Math.max(j.progress || 0, 4)}%"></span></span>`).join(" ");
   ind.classList.toggle("hidden", !running.length);
-  ind.onclick = () => go("laeufe", running.length === 1 && running[0].run_id ? running[0].run_id : null);
+  ind.onclick = () => go("laeufe", running.length === 1 && running[0].run_id && !QJOB(running[0]) ? running[0].run_id : null);
   const badge = $("#badge-runs");
   badge.textContent = running.length; badge.classList.toggle("hidden", !running.length);
   let seen = [];
   try { seen = JSON.parse(sessionStorage.getItem("sw-jobs-seen") || "[]"); } catch (e) {}
   jobs.filter((j) => j.status !== "laeuft" && !seen.includes(j.id)).forEach((j) => {
     seen.push(j.id);
-    if (S.jobsRunning) toast(j.status === "fertig" ? `KI fertig (${j.ziel}): ${j.meldung}` : `KI-Fehler (${j.ziel}): ${j.meldung}`, j.status === "fertig" ? "ok" : "bad");
+    if (S.jobsRunning) toast(j.status === "fertig" ? `KI fertig (${j.ziel}): ${j.meldung}` : j.status === "abgebrochen" ? `KI gestoppt (${j.ziel}).`
+      : `KI-Fehler (${j.ziel}): ${j.meldung}`, j.status === "fertig" || j.status === "abgebrochen" ? "ok" : "bad");
   });
   try { sessionStorage.setItem("sw-jobs-seen", JSON.stringify(seen.slice(-50))); } catch (e) {}
   const wasRunning = S.jobsRunning;
@@ -2996,123 +3045,208 @@ function regieRow(rg) {
 async function regieEditor(id) {
   const box = $("#tts-regie-edit");
   if (!box) return;
-  const r = await api(W(`/episodes/${id}/tts/regie`));
+  let r = await api(W(`/episodes/${id}/tts/regie`));
   const opt = (list, sel, empty) => `<option value="" title="${esc(empty === "normal" ? "Tempo des Stils" : regieDe("neutral"))}">${empty}</option>`
     + list.map((x) => `<option ${x === sel ? "selected" : ""} title="${esc(regieDe(x))}">${esc(x)}</option>`).join("");
   const chip = (attr, v, label, title) => `<button class="ghost small" ${attr}="${esc(v)}" title="${esc(title)}" style="padding:2px 6px">${esc(label)}</button>`;
+  let personen = [...r.personen];
+  const personOpt = (sel) => [...new Set([...personen, sel])].map((n) => `<option ${n === sel ? "selected" : ""}>${esc(n)}</option>`).join("")
+    + `<option value="__neu">＋ neue Person …</option>`;
+  // Ein Absatz = <tbody>, eine Zeile je Sprechblase (Person + Stil + Text ohne eckige Klammern)
+  const paraHtml = (g) => g.blasen.map((b, k) => `<tr data-rb>
+      <td>${k ? "" : `<input type="checkbox" data-rsel title="Für „neu vertonen“ auswählen">`}</td>
+      <td class="muted">${k ? "" : g.nr}</td>
+      <td><select data-bw title="Wer spricht diese Sprechblase">${personOpt(b.sprecher)}</select></td>
+      <td><select data-bs title="Stil dieser Sprechblase">${opt(r.stile, b.stil, "neutral")}</select></td>
+      <td>${k ? "" : `<select data-rf="tempo">${opt(r.tempi, g.tempo, "normal")}</select>`}</td>
+      <td style="width:52%"><textarea data-bt rows="2">${esc(b.text)}</textarea>
+        <div class="row" style="gap:4px">
+          <button class="ghost small" data-bsplit style="padding:1px 6px" title="Ab der Cursorposition eine neue Sprechblase beginnen">＋ Sprechblase</button>
+          ${k ? `<button class="ghost small" data-bdel style="padding:1px 6px" title="Mit der Sprechblase davor zusammenführen">⤒ zusammenführen</button>` : ""}</div>
+        ${k ? "" : `<div class="small muted" data-rinfo ${g.umformuliert ? "" : "hidden"}>✎ Für das Hörspiel umformuliert – der Folgentext bleibt im Original.
+          <button class="ghost small" data-rorig style="padding:1px 6px" title="Originaltext wieder einsetzen (Sprechblasen, Geräusche und Stile gehen dabei verloren)">↺ Original</button></div>
+          <div class="small err" data-rerr></div>`}</td>
+      <td class="regie-ton">${k ? "" : `<div class="row" style="gap:4px;flex-wrap:nowrap">
+        <button class="ghost small" data-rplay title="Diesen Absatz anhören (gewählter Take; wird bei Bedarf gesprochen)">▶</button>
+        <button class="ghost small" data-rnew title="Neuen Take aufnehmen und anhören">🔁</button></div>
+        <select data-rtake class="small" title="Take für das Zusammenfügen wählen" ${g.takes.length > 1 ? "" : "hidden"}>
+          ${g.takes.map((t) => `<option value="${t}" ${t === g.take ? "selected" : ""}>Take ${t + 1}</option>`).join("")}</select>`}</td>
+      <td style="white-space:nowrap">${k ? "" : `<span data-rst></span>
+        <button class="ghost small" data-rsave hidden title="Diesen Absatz speichern">💾</button>`}</td></tr>`).join("");
   box.innerHTML = `<div class="regie-tags">
       <div class="row" style="flex-wrap:wrap;gap:4px"><span class="small muted" style="min-width:70px">Geräusche</span>
         ${r.tags.map((t) => chip("data-rins", t, t, `${regieDe(t) || t} – Klick fügt es an der Cursorposition ein`)).join("")}</div>
       <div class="row" style="flex-wrap:wrap;gap:4px"><span class="small muted" style="min-width:70px">Stilwechsel</span>
-        ${[...r.stile, "neutral"].map((st) => chip("data-rins", `[${st}]`, `[${st}]`, `${regieDe(st) || st} – ab hier bis zum nächsten Wechsel bzw. Absatzende so sprechen`)).join("")}</div>
+        ${[...r.stile, "neutral"].map((st) => chip("data-rsplit-stil", st, st, `${regieDe(st) || st} – ab der Cursorposition neue Sprechblase in diesem Stil`)).join("")}</div>
+      <div class="row" style="flex-wrap:wrap;gap:4px"><span class="small muted" style="min-width:70px">Person</span>
+        <span id="regie-personen" class="row" style="flex-wrap:wrap;gap:4px"></span></div>
       <div class="row" style="gap:8px;align-items:center">
-        <span id="regie-filter"></span>
+        <input type="search" id="regie-q" placeholder="Filtern …" style="max-width:200px">
         <button class="ki" id="regie-retake" disabled title="Für die angehakten Absätze je einen neuen Take aufnehmen – sonst wird nichts neu gesprochen">Ausgewählte neu sprechen</button>
         <button class="primary" id="regie-save" disabled title="Alle geänderten Absätze speichern">💾 Speichern</button>
         <span class="small muted">Speichert auch von selbst (beim Verlassen der Zelle und kurz nach dem Tippen). <b id="regie-status"></b></span></div></div>
-    <div class="regie-scroll" data-filterziel="#regie-filter"><table class="small"><thead><tr><th></th><th>#</th><th>Sprecher</th><th>Stil am Anfang</th><th title="normal = Tempo des Stils; slow/fast nur, wenn du es hier setzt">Tempo</th><th>Sprechtext</th><th>Ton</th><th></th></tr></thead><tbody>
-      ${r.segmente.map((g) => `<tr data-rnr="${g.nr}"><td><input type="checkbox" data-rsel title="Für „neu vertonen“ auswählen"></td>
-        <td class="muted">${g.nr}</td><td>${esc(g.sprecher)}</td>
-        <td><select data-rf="stil">${opt(r.stile, g.stil, "neutral")}</select></td>
-        <td><select data-rf="tempo">${opt(r.tempi, g.tempo, "normal")}</select></td>
-        <td style="width:52%"><textarea data-rf="text" rows="3" data-orig="${esc(g.text)}">${esc(g.sprechtext)}</textarea>
-          <div class="small muted" data-rinfo ${g.umformuliert ? "" : "hidden"}>✎ Für das Hörspiel umformuliert – der Folgentext bleibt im Original.
-            <button class="ghost small" data-rorig style="padding:1px 6px" title="Originaltext wieder einsetzen (Geräusche und Stilwechsel gehen dabei verloren)">↺ Original</button></div>
-          <div class="small err" data-rerr></div></td>
-        <td class="regie-ton"><div class="row" style="gap:4px;flex-wrap:nowrap">
-          <button class="ghost small" data-rplay title="Diesen Absatz anhören (gewählter Take; wird bei Bedarf gesprochen)">▶</button>
-          <button class="ghost small" data-rnew title="Neuen Take aufnehmen und anhören">🔁</button></div>
-          <select data-rtake class="small" title="Take für das Zusammenfügen wählen" ${g.takes.length > 1 ? "" : "hidden"}>
-            ${g.takes.map((t) => `<option value="${t}" ${t === g.take ? "selected" : ""}>Take ${t + 1}</option>`).join("")}</select></td>
-        <td style="white-space:nowrap"><span data-rst></span>
-          <button class="ghost small" data-rsave hidden title="Diesen Absatz speichern">💾</button></td></tr>`).join("")}</tbody></table></div>`;
+    <div class="regie-scroll"><table class="small" data-enh="1"><thead><tr><th></th><th>#</th><th>Person</th><th>Stil</th><th title="normal = Tempo des Stils; slow/fast nur, wenn du es hier setzt">Tempo</th><th>Sprechtext</th><th>Ton</th><th></th></tr></thead>
+      ${r.segmente.map((g) => `<tbody data-rnr="${g.nr}" data-own="${esc(g.sprecher)}" data-orig="${esc(g.text)}">${paraHtml(g)}</tbody>`).join("")}</table></div>`;
   const tags = $(".regie-tags", box);
   const top = $(".top") ? $(".top").offsetHeight : 0;
   tags.style.top = `${top}px`;  // Leiste bleibt unter dem Kopf stehen, solange der Editor sichtbar ist
   const status = $("#regie-status");
-  let queue = Promise.resolve(), pending = 0;
-  const norm = (t) => t.replace(/\s+/g, " ").trim();
-  const bare = (t) => t.replace(/<[^<>\n]{1,40}>/g, "").replace(/\[[a-z-]+\]/g, "").replace(/\s+/g, "");
-  const showInfo = (tr) => {  // Hinweis, wenn der Sprechtext im Wortlaut vom Folgentext abweicht
-    const ta = $('[data-rf="text"]', tr);
-    $("[data-rinfo]", tr).hidden = !ta.value.trim() || bare(ta.value) === bare(ta.dataset.orig);
+  let queue = Promise.resolve(), pending = 0, last = null;
+  const bare = (t) => t.replace(/<[^<>\n]{1,40}>/g, "").replace(/\[[^\[\]\n]{1,40}\]/g, "").replace(/\s+/g, "");
+  const paras = () => [...box.querySelectorAll("tbody[data-rnr]")];
+  const blasenOf = (tb) => [...tb.querySelectorAll("tr[data-rb]")].map((tr) => ({
+    sprecher: $("[data-bw]", tr).value, stil: $("[data-bs]", tr).value, text: $("[data-bt]", tr).value.trim() }));
+  const rowState = (tb) => ({ nr: +tb.dataset.rnr, tempo: $('[data-rf="tempo"]', tb).value, blasen: blasenOf(tb) });
+  const showInfo = (tb) => {  // Hinweis, wenn der Sprechtext im Wortlaut vom Folgentext abweicht
+    const joined = blasenOf(tb).map((b) => b.text).join(" ");
+    $("[data-rinfo]", tb).hidden = !joined.trim() || bare(joined) === bare(tb.dataset.orig);
   };
-  const rowState = (tr) => {
-    const ta = $('[data-rf="text"]', tr);
-    return { nr: +tr.dataset.rnr, stil: $('[data-rf="stil"]', tr).value, tempo: $('[data-rf="tempo"]', tr).value, text: norm(ta.value) === norm(ta.dataset.orig) ? "" : ta.value };
+  const renderPersonen = () => {
+    $("#regie-personen").innerHTML = personen.map((n) => chip("data-rsplit-who", n, n, `Ab der Cursorposition spricht ${n} – neue Sprechblase`)).join("");
+    bindChips($("#regie-personen"));
   };
   const saveAll = $("#regie-save");
-  const rows = () => [...box.querySelectorAll("[data-rnr]")];
-  rows().forEach((tr) => (tr.dataset.saved = JSON.stringify(rowState(tr))));
-  const isDirty = (tr) => JSON.stringify(rowState(tr)) !== tr.dataset.saved;
+  const isDirty = (tb) => JSON.stringify(rowState(tb)) !== tb.dataset.saved;
   const refreshDirty = () => {  // Speichern-Knöpfe nur, wenn es Ungespeichertes gibt
     let n = 0;
-    rows().forEach((tr) => { const d = isDirty(tr); $("[data-rsave]", tr).hidden = !d; n += d ? 1 : 0; });
+    paras().forEach((tb) => { const d = isDirty(tb); $("[data-rsave]", tb).hidden = !d; n += d ? 1 : 0; });
     saveAll.disabled = !n;
     saveAll.textContent = n ? `💾 Speichern (${n})` : "💾 Speichern";
     if (n && !pending) status.textContent = `${n} ungespeichert`;
   };
-  const saveRow = (tr) => {
-    clearTimeout(tr._timer);
-    if (!isDirty(tr)) return refreshDirty();
-    const state = rowState(tr);
+  const redraw = (tb, g) => {  // Absatz neu zeichnen (z. B. nachdem Klammern zu Sprechblasen wurden)
+    const keep = { sel: $("[data-rsel]", tb).checked, take: $("[data-rtake]", tb).innerHTML, takeHidden: $("[data-rtake]", tb).hidden,
+                   st: $("[data-rst]", tb).textContent };
+    g.blasen.forEach((b) => { if (!personen.includes(b.sprecher)) personen.push(b.sprecher); });
+    tb.innerHTML = paraHtml(g);
+    $("[data-rsel]", tb).checked = keep.sel;
+    $("[data-rtake]", tb).innerHTML = keep.take; $("[data-rtake]", tb).hidden = keep.takeHidden;
+    $("[data-rst]", tb).textContent = keep.st;
+    bindPara(tb);
+    showInfo(tb);
+  };
+  const localDraw = (tb, blasen) => redraw(tb, { nr: +tb.dataset.rnr, tempo: $('[data-rf="tempo"]', tb).value, blasen,
+    umformuliert: false, takes: [], take: 0 });
+  const saveRow = (tb) => {
+    clearTimeout(tb._timer);
+    if (!isDirty(tb)) return refreshDirty();
+    const state = rowState(tb);
     const json = JSON.stringify(state);
-    const mark = $("[data-rst]", tr), err = $("[data-rerr]", tr);
+    const mark = $("[data-rst]", tb), err = $("[data-rerr]", tb);
     mark.textContent = "…"; mark.title = ""; pending++; status.textContent = "speichert …";
     queue = queue.then(async () => {
       try {
-        await api(W(`/episodes/${id}/tts/regie`), { method: "PUT", body: { segmente: [state] } });
-        tr.dataset.saved = json;
-        mark.textContent = "✓"; mark.className = "muted"; err.textContent = "";
+        const res = await api(W(`/episodes/${id}/tts/regie`), { method: "PUT", body: { segmente: [state] } });
+        const g = res.segmente[state.nr - 1];
+        const fresh = JSON.stringify({ nr: state.nr, tempo: state.tempo, blasen: g.blasen.map((b) => ({ sprecher: b.sprecher, stil: b.stil || "", text: b.text })) });
+        const typing = tb.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA";
+        if (fresh !== json && !(typing && JSON.stringify(rowState(tb)) !== json)) redraw(tb, g);  // Python hat Klammern in Sprechblasen verwandelt
+        tb.dataset.saved = JSON.stringify(rowState(tb));
+        mark.textContent = "✓"; mark.className = "muted"; if ($("[data-rerr]", tb)) $("[data-rerr]", tb).textContent = "";
       } catch (e) {
         mark.textContent = "⚠"; mark.className = "err"; mark.title = e.message;
-        err.textContent = `Nicht gespeichert: ${e.message}`;  // bleibt sichtbar, bis es klappt
+        if (err) err.textContent = `Nicht gespeichert: ${e.message}`;  // bleibt sichtbar, bis es klappt
         toast(e.message, "bad");
       }
       pending--;
-      status.textContent = pending ? "speichert …" : rows().some(isDirty) ? "" : "alles gespeichert ✓";
+      status.textContent = pending ? "speichert …" : paras().some(isDirty) ? "" : "alles gespeichert ✓";
       refreshDirty();
     });
   };
-  saveAll.onclick = () => rows().filter(isDirty).forEach(saveRow);
-  box.querySelectorAll("[data-rorig]").forEach((b) => (b.onclick = () => {
-    const tr = b.closest("tr"), ta = $('[data-rf="text"]', tr);
-    ta.value = ta.dataset.orig;
-    showInfo(tr);
-    saveRow(tr);
-  }));
-  box.querySelectorAll("[data-rsave]").forEach((b) => (b.onclick = () => saveRow(b.closest("tr"))));
-  let last = null;
-  box.querySelectorAll("textarea[data-rf]").forEach((t) => {
-    const tr = t.closest("tr");
-    t.onfocus = () => (last = t);
-    t.onblur = () => saveRow(tr);
-    t.oninput = () => {  // kurz nach dem Tippen von selbst speichern
-      refreshDirty();
-      showInfo(tr);
-      clearTimeout(tr._timer);
-      tr._timer = setTimeout(() => saveRow(tr), 1500);
+  const splitAt = (ta, change) => {  // Sprechblase an der Cursorposition teilen; change(neue Blase) setzt Person/Stil
+    const tr = ta.closest("tr"), tb = tr.closest("tbody");
+    const list = blasenOf(tb), k = [...tb.querySelectorAll("tr[data-rb]")].indexOf(tr);
+    const a = ta.selectionStart ?? ta.value.length;
+    const head = ta.value.slice(0, a).trim(), tail = ta.value.slice(a).trim();
+    const nb = { ...list[k], text: tail };
+    change(nb);
+    if (head) { list[k].text = head; list.splice(k + 1, 0, nb); } else list[k] = { ...nb, text: tail || list[k].text };
+    localDraw(tb, list);
+    const target = tb.querySelectorAll("[data-bt]")[head ? k + 1 : k];
+    if (target) { target.focus(); target.setSelectionRange(0, 0); last = target; }
+    saveRow(tb);
+  };
+  const bindChips = (root) => {
+    root.querySelectorAll("[data-rins],[data-rsplit-stil],[data-rsplit-who]").forEach((b) => (b.onmousedown = (e) => e.preventDefault()));
+    root.querySelectorAll("[data-rins]").forEach((b) => (b.onclick = () => {
+      if (!last || !document.contains(last)) return toast("Erst in einen Sprechtext klicken.");
+      const a = last.selectionStart ?? last.value.length, z = last.selectionEnd ?? a;
+      const before = `${last.value.slice(0, a)}${a && last.value[a - 1] !== " " ? " " : ""}${b.dataset.rins} `;
+      last.value = `${before}${last.value.slice(z).replace(/^\s+/, "")}`.replace(/\s+$/, "");
+      last.focus();
+      last.setSelectionRange(before.length, before.length);
+      saveRow(last.closest("tbody"));
+    }));
+    root.querySelectorAll("[data-rsplit-stil]").forEach((b) => (b.onclick = () => {
+      if (!last || !document.contains(last)) return toast("Erst in einen Sprechtext klicken.");
+      splitAt(last, (nb) => (nb.stil = b.dataset.rsplitStil === "neutral" ? "" : b.dataset.rsplitStil));
+    }));
+    root.querySelectorAll("[data-rsplit-who]").forEach((b) => (b.onclick = () => {
+      if (!last || !document.contains(last)) return toast("Erst in einen Sprechtext klicken.");
+      splitAt(last, (nb) => { nb.sprecher = b.dataset.rsplitWho; nb.stil = ""; });
+    }));
+  };
+  const bindPara = (tb) => {
+    tb.querySelectorAll("[data-bt]").forEach((t) => {
+      t.onfocus = () => (last = t);
+      t.onblur = () => saveRow(tb);
+      t.oninput = () => {  // kurz nach dem Tippen von selbst speichern
+        refreshDirty();
+        showInfo(tb);
+        clearTimeout(tb._timer);
+        tb._timer = setTimeout(() => saveRow(tb), 1500);
+      };
+    });
+    tb.querySelectorAll("[data-bs],[data-rf]").forEach((sel) => (sel.onchange = () => saveRow(tb)));
+    tb.querySelectorAll("[data-bw]").forEach((sel) => (sel.onchange = () => {
+      if (sel.value === "__neu") {
+        const name = (prompt("Name der Person (mit Großbuchstaben beginnen):") || "").trim();
+        if (!/^[A-ZÄÖÜ]/.test(name)) { sel.value = sel.querySelector("option[selected]")?.value || tb.dataset.own; if (name) toast("Der Name muss mit einem Großbuchstaben beginnen.", "bad"); return; }
+        if (!personen.includes(name)) { personen.push(name); renderPersonen(); }
+        sel.insertAdjacentHTML("afterbegin", `<option>${esc(name)}</option>`);
+        sel.value = name;
+      }
+      saveRow(tb);
+    }));
+    tb.querySelectorAll("[data-bsplit]").forEach((b) => (b.onmousedown = (e) => e.preventDefault()));
+    tb.querySelectorAll("[data-bsplit]").forEach((b) => (b.onclick = () => {
+      const ta = $("[data-bt]", b.closest("tr"));
+      splitAt(last && b.closest("tr").contains(last) ? last : ta, () => {});
+    }));
+    tb.querySelectorAll("[data-bdel]").forEach((b) => (b.onclick = () => {
+      const list = blasenOf(tb), k = [...tb.querySelectorAll("tr[data-rb]")].indexOf(b.closest("tr"));
+      list[k - 1].text = `${list[k - 1].text} ${list[k].text}`.trim();
+      list.splice(k, 1);
+      localDraw(tb, list);
+      saveRow(tb);
+    }));
+    const orig = $("[data-rorig]", tb);
+    if (orig) orig.onclick = () => {
+      const first = blasenOf(tb)[0];
+      localDraw(tb, [{ sprecher: tb.dataset.own, stil: first.stil, text: tb.dataset.orig }]);
+      saveRow(tb);
     };
-  });
-  box.querySelectorAll("select[data-rf]").forEach((sel) => (sel.onchange = () => saveRow(sel.closest("tr"))));
-  box.querySelectorAll("[data-rins]").forEach((b) => (b.onmousedown = (e) => e.preventDefault()));
-  box.querySelectorAll("[data-rins]").forEach((b) => (b.onclick = () => {
-    if (!last) return toast("Erst in einen Sprechtext klicken.");
-    const a = last.selectionStart ?? last.value.length, z = last.selectionEnd ?? a;
-    const ins = b.dataset.rins;
-    const before = `${last.value.slice(0, a)}${a && last.value[a - 1] !== " " ? " " : ""}${ins} `;
-    last.value = `${before}${last.value.slice(z).replace(/^\s+/, "")}`.replace(/\s+$/, "");
-    last.focus();
-    last.setSelectionRange(before.length, before.length);
-    saveRow(last.closest("tr"));
-  }));
-  const picked = () => [...box.querySelectorAll("[data-rsel]:checked")].map((c) => +c.closest("tr").dataset.rnr);
+    $("[data-rsave]", tb).onclick = () => saveRow(tb);
+    $("[data-rsel]", tb).onchange = refreshPicked;
+    $("[data-rplay]", tb).onclick = (e) => (e.currentTarget === playBtn ? stopPlay() : speak(tb, {}));
+    $("[data-rnew]", tb).onclick = () => speak(tb, { neu: true });
+    $("[data-rtake]", tb).onchange = (e) => speak(tb, { take: +e.target.value, waehlen: true });
+  };
+  saveAll.onclick = () => paras().filter(isDirty).forEach(saveRow);
+  const picked = () => [...box.querySelectorAll("[data-rsel]:checked")].map((c) => +c.closest("tbody").dataset.rnr);
   const retake = $("#regie-retake");
-  box.querySelectorAll("[data-rsel]").forEach((c) => (c.onchange = () => {
+  const refreshPicked = () => {
     const n = picked().length;
     retake.disabled = !n;
     retake.textContent = n ? `${n} ${n > 1 ? "Absätze" : "Absatz"} neu sprechen` : "Ausgewählte neu sprechen";
-  }));
+  };
+  $("#regie-q").oninput = (e) => {  // Filter über Person, Stil und Sprechtext
+    const q = e.target.value.trim().toLowerCase();
+    paras().forEach((tb) => {
+      const hay = blasenOf(tb).map((b) => `${b.sprecher} ${b.stil} ${b.text}`).join(" ").toLowerCase();
+      tb.style.display = !q || hay.includes(q) ? "" : "none";
+    });
+  };
   // ---- Ton je Absatz: anhören, neuer Take, Take wählen (zusammengefügt wird erst mit „Hörspiel zusammenfügen“)
   let player = null, playBtn = null;
   const stopPlay = () => {  // laufende Wiedergabe beenden, Knopf zurück auf ▶
@@ -3120,50 +3254,50 @@ async function regieEditor(id) {
     if (playBtn) { playBtn.textContent = "▶"; playBtn.title = "Diesen Absatz anhören (gewählter Take; wird bei Bedarf gesprochen)"; }
     player = playBtn = null;
   };
-  const play = (name, tr) => {
+  const play = (name, tb) => {
     stopPlay();
     const audio = new Audio(W(`/episodes/${id}/tts/absatz/${name}`));
     player = audio;
-    playBtn = $("[data-rplay]", tr);
+    playBtn = $("[data-rplay]", tb);
     playBtn.textContent = "⏸"; playBtn.title = "Anhalten";
     audio.onended = audio.onerror = () => { if (player === audio) stopPlay(); };
     audio.play().catch(() => { if (player === audio) stopPlay(); });
   };
-  const speak = async (tr, body, autoplay = true) => {
-    const nr = +tr.dataset.rnr, mark = $("[data-rst]", tr);
-    rows().filter(isDirty).forEach(saveRow);
+  const speak = async (tb, body, autoplay = true) => {
+    const nr = +tb.dataset.rnr, mark = $("[data-rst]", tb);
+    paras().filter(isDirty).forEach(saveRow);
     await queue;  // erst alle Änderungen speichern, dann sprechen
-    tr.querySelectorAll("[data-rplay],[data-rnew],[data-rtake]").forEach((b) => (b.disabled = true));
+    tb.querySelectorAll("[data-rplay],[data-rnew],[data-rtake]").forEach((b) => (b.disabled = true));
     mark.textContent = "🎙"; mark.title = "wird gesprochen …"; mark.className = "muted";
     try {
       const res = await api(W(`/episodes/${id}/tts/absatz/${nr}`), { method: "POST", body });
-      const sel = $("[data-rtake]", tr);
+      const sel = $("[data-rtake]", tb);
       sel.innerHTML = res.takes.map((t) => `<option value="${t}" ${t === res.gewaehlt ? "selected" : ""}>Take ${t + 1}</option>`).join("");
       sel.hidden = res.takes.length < 2;
       mark.textContent = `${res.sekunden}s`; mark.title = `Take ${res.take + 1}${res.take === res.gewaehlt ? " (gewählt)" : ""}`;
-      if (autoplay) play(res.datei, tr);
+      if (autoplay) play(res.datei, tb);
       return res;
     } catch (e) {
       mark.textContent = "⚠"; mark.className = "err"; mark.title = e.message; toast(e.message, "bad");
     } finally {
-      tr.querySelectorAll("[data-rplay],[data-rnew],[data-rtake]").forEach((b) => (b.disabled = false));
+      tb.querySelectorAll("[data-rplay],[data-rnew],[data-rtake]").forEach((b) => (b.disabled = false));
     }
   };
-  box.querySelectorAll("[data-rplay]").forEach((b) => (b.onclick = () => (b === playBtn ? stopPlay() : speak(b.closest("tr"), {}))));
-  box.querySelectorAll("[data-rnew]").forEach((b) => (b.onclick = () => speak(b.closest("tr"), { neu: true })));
-  box.querySelectorAll("[data-rtake]").forEach((sel) => (sel.onchange = () => speak(sel.closest("tr"), { take: +sel.value, waehlen: true })));
   retake.onclick = () => guard(async () => {
-    const rows = picked().map((nr) => $(`tr[data-rnr="${nr}"]`, box));
-    if (!rows.length) return;
+    const list = picked().map((nr) => $(`tbody[data-rnr="${nr}"]`, box));
+    if (!list.length) return;
     retake.disabled = true;
-    for (const tr of rows) {  // nacheinander: nur diese Absätze werden neu gesprochen
-      status.textContent = `spricht Absatz ${tr.dataset.rnr} …`;
-      await speak(tr, { neu: true }, false);
-      $("[data-rsel]", tr).checked = false;
+    for (const tb of list) {  // nacheinander: nur diese Absätze werden neu gesprochen
+      status.textContent = `spricht Absatz ${tb.dataset.rnr} …`;
+      await speak(tb, { neu: true }, false);
+      $("[data-rsel]", tb).checked = false;
     }
-    status.textContent = `${rows.length} neue Takes – mit ▶ anhören, im Auswahlfeld tauschen.`;
+    status.textContent = `${list.length} neue Takes – mit ▶ anhören, im Auswahlfeld tauschen.`;
     retake.textContent = "Ausgewählte neu sprechen";
   });
+  bindChips(tags);
+  renderPersonen();
+  paras().forEach((tb) => { bindPara(tb); tb.dataset.saved = JSON.stringify(rowState(tb)); });
 }
 
 async function ttsCard(id) {

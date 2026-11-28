@@ -189,6 +189,122 @@ def teile(text: str, start: str | None, stile=None) -> list:
     return [(c, s) for c, s in merged]
 
 
+_SPEAKER = re.compile(r"\[([A-ZÄÖÜ][^\[\]\n]{0,39})\]")  # [Lena], [Erzähler] – Stilwechsel sind klein geschrieben
+
+
+def sprecher_im_text(text: str | None) -> list:
+    """Sprecher-Tags im Sprechtext (neue Sprechblasen fürs Hörspiel), in Reihenfolge, ohne Doppelte."""
+    return list(dict.fromkeys(m.group(1).strip() for m in _SPEAKER.finditer(text or "")))
+
+
+def sprecher_teile(text: str, sprecher: str) -> list:
+    """Sprechtext an Sprecher-Tags zerlegen: [(Sprecher, Text)]. Ohne Tag spricht der Sprecher des Absatzes.
+    Steht nach dem Tag Rede in Anführungszeichen, geht der Erzähltext danach an den Erzähler.
+    Das Hörspiel muss dabei nicht mehr zum Folgentext passen."""
+    from . import episodes
+    if not _SPEAKER.search(text or ""):
+        return [(sprecher, text)] if (text or "").strip() else []
+    chunks, last, current = [], 0, sprecher
+    for match in _SPEAKER.finditer(text):
+        chunks.append((current, text[last:match.start()]))
+        current, last = match.group(1).strip(), match.end()
+    chunks.append((current, text[last:]))
+    out: list = []
+    for name, part in chunks:
+        part = part.strip()
+        if not part:
+            continue
+        if name != sprecher and not episodes._is_narrator(name) and part[:1] in episodes.QUOTE_CLOSE:
+            pieces = [(s["sprecher"], s["text"]) for s in episodes._split_dialog(name, part)]
+        else:
+            pieces = [(name, part)]
+        for who, piece in pieces:
+            if out and out[-1][0] == who:
+                out[-1] = (who, out[-1][1] + " " + piece)
+            else:
+                out.append((who, piece))
+    return out
+
+
+def blasen_aus_text(text: str | None, stil: str | None, sprecher: str, stile=None) -> list:
+    """Sprechtext → Sprechblasen [{sprecher, stil, text}]: jede eckige Klammer ([Lena] oder [warm]) beginnt eine neue
+    Sprechblase, in der Person bzw. Stil eingetragen sind – im Text bleiben nur Geräusche (<sigh> …)."""
+    names = _names(stile)
+    out: list = []
+
+    def add(who, current, chunk):
+        chunk = " ".join((chunk or "").split())
+        if chunk:
+            out.append({"sprecher": who, "stil": current, "text": chunk})
+
+    first = True
+    for who, part in sprecher_teile(text or "", sprecher):
+        current, pos = (stil if first else None), 0
+        first = False
+        for match in _MARK.finditer(part):
+            if match.group(1) not in names:
+                continue
+            add(who, current, part[pos:match.start()])
+            current = None if match.group(1) == NEUTRAL else match.group(1)
+            pos = match.end()
+        add(who, current, part[pos:])
+    return out
+
+
+def text_aus_blasen(blasen: list, sprecher: str) -> tuple:
+    """Sprechblasen → (Anfangsstil, Text mit [Person]/[stil]) – nur als Zusammenfassung (Zählen, Besetzung, ältere
+    Versionen). Maßgeblich für die Vertonung sind die Sprechblasen selbst."""
+    parts, previous, start = [], sprecher, None
+    for index, b in enumerate(blasen):
+        who = b.get("sprecher") or sprecher
+        marks = [f"[{who}]"] if who != previous else []
+        if index == 0:
+            start = b.get("stil")
+        elif b.get("stil") or who == previous:
+            marks.append(f"[{b.get('stil') or NEUTRAL}]")
+        parts.append(" ".join(marks + [b["text"]]))
+        previous = who
+    return start, " ".join(parts)
+
+
+def _konfektionieren(entry: dict, seg: dict, stile=None) -> dict:
+    """Regie eines Absatzes reparieren: eckige Klammern im Sprechtext werden eigene Sprechblasen."""
+    own = seg["sprecher"]
+    if entry.get("blasen"):
+        flat = []
+        for b in entry["blasen"]:
+            flat += blasen_aus_text(b.get("text"), b.get("stil"), b.get("sprecher") or own, stile)
+        entry["blasen"] = flat
+    elif entry.get("text") and (_MARK.search(entry["text"]) or _SPEAKER.search(entry["text"])):
+        entry["blasen"] = blasen_aus_text(entry["text"], entry.get("stil"), own, stile)
+    if entry.get("blasen"):
+        entry["stil"], entry["text"] = text_aus_blasen(entry["blasen"], own)
+    else:
+        entry.pop("blasen", None)
+    return entry
+
+
+def blasen_der_zeile(entry: dict | None, seg: dict) -> list:
+    """Sprechblasen eines Absatzes für Editor und Vertonung (ohne Regie: eine Blase mit dem Folgentext)."""
+    entry = entry or {}
+    if entry.get("blasen"):
+        return entry["blasen"]
+    return [{"sprecher": seg["sprecher"], "stil": entry.get("stil"), "text": entry.get("text") or seg["text"]}]
+
+
+def fuer_server(text: str, extra: dict, server: dict | None) -> tuple:
+    """Teil eines Absatzes für einen anderen Server (anderer Sprecher): nur Tags und Stil, die dieser kann."""
+    caps = faehig(server)
+    if not caps:
+        return ohne_tags(text), {}
+    allowed = {t.lower() for t in caps["tags"]}
+    text = " ".join(_TAG.sub(lambda m: m.group(0) if m.group(0).lower() in allowed else " ", text).split())
+    extra = {k: v for k, v in extra.items() if k != "style" or v in caps["stile"]}
+    if extra.get("pace") and extra["pace"] not in caps["tempi"]:
+        extra.pop("pace")
+    return text, extra
+
+
 def atmen(text: str, stufe: str, tags: list, stil: str | None = None) -> str:
     """Atmer einsetzen: vor einem Satz, wenn seit dem letzten Atmer (oder Tag, oder Absatzbeginn) genug gesprochen wurde,
     und vor sehr langen Sätzen; bei „lebendig“ auch zu Beginn langer Absätze. Nie direkt neben einem anderen Tag."""
@@ -258,10 +374,18 @@ def gueltig(conn: sqlite3.Connection, episode_id: int, segments: list | None = N
     segments = segments if segments is not None else episodes.get_episode(conn, episode_id)["segmente"]
     if data.get("hash") != text_hash(segments) or len(data["segmente"]) != len(segments):
         return None
+    for entry, seg in zip(data["segmente"], segments):  # ältere Regie: Klammern im Text → Sprechblasen
+        if entry:
+            _konfektionieren(entry, seg)
     return data
 
 
 def _speichern(conn: sqlite3.Connection, episode_id: int, data: dict) -> dict:
+    segments = episodes.get_episode(conn, episode_id)["segmente"]
+    if len(segments) == len(data.get("segmente") or []):
+        for entry, seg in zip(data["segmente"], segments):
+            if entry:
+                _konfektionieren(entry, seg)
     old = conn.execute("SELECT value FROM world_meta WHERE key = ?", (_key(episode_id),)).fetchone()
     if old and old[0]:
         service.set_meta(conn, _key(episode_id) + ".vorher", old[0])  # nichts löschen: letzte Fassung aufheben
@@ -476,7 +600,12 @@ def _setzen(conn: sqlite3.Connection, episode_id: int, changes: list, caps: dict
             if stil and stil not in caps["stile"]:
                 raise ValueError(f"Unbekannter Stil „{stil}“.")
             entry["stil"] = stil
+            if entry.get("blasen"):
+                entry["blasen"][0]["stil"] = stil
+        if "blasen" in change:
+            _blasen_setzen(entry, segments[index], change.get("blasen") or [], caps, index)
         if "text" in change:
+            entry.pop("blasen", None)  # Text von Hand ersetzt die Sprechblasen; Klammern werden wieder zu Blasen
             text = (change["text"] or "").strip()
             original = segments[index]["text"]
             unknown = sorted({t for t in _TAG.findall(text) if t.lower() not in {x.lower() for x in caps["tags"]}})
@@ -484,7 +613,7 @@ def _setzen(conn: sqlite3.Connection, episode_id: int, changes: list, caps: dict
                 raise ValueError(f"Absatz {index + 1}: unbekannte Geräusche {' '.join(unknown)}.")
             names = _names(caps["stile"])
             marks = sorted({m for m in re.findall(r"\[([^\[\]\s]{2,25})\]", text)
-                            if m not in names and f"[{m}]" not in original})
+                            if m not in names and f"[{m}]" not in original and not _SPEAKER.fullmatch(f"[{m}]")})
             if marks:
                 raise ValueError(f"Absatz {index + 1}: unbekannter Stilwechsel {' '.join(f'[{m}]' for m in marks)}.")
             entry["text"] = bereinigen(text, original, caps["tags"], MAX_TAGS["hand"], caps["stile"], wortlaut_frei=True)
@@ -492,6 +621,36 @@ def _setzen(conn: sqlite3.Connection, episode_id: int, changes: list, caps: dict
     data["stufe"] = data.get("stufe") or "hand"
     data["bearbeitet_am"] = time.strftime("%Y-%m-%d %H:%M")
     return _speichern(conn, episode_id, data)
+
+
+def _blasen_setzen(entry: dict, seg: dict, blasen: list, caps: dict, index: int) -> None:
+    """Sprechblasen eines Absatzes von Hand: [{sprecher, stil, text}]. Klammern im Text werden weitere Blasen;
+    eine einzige Blase mit dem Originaltext ohne Geräusche und Stil = keine Regie für den Absatz."""
+    own = seg["sprecher"]
+    allowed = {x.lower() for x in caps["tags"]}
+    clean = []
+    for b in blasen:
+        if not isinstance(b, dict):
+            raise ValueError(f"Absatz {index + 1}: Sprechblase ungültig.")
+        who = " ".join(str(b.get("sprecher") or own).split())
+        if not _SPEAKER.fullmatch(f"[{who}]"):
+            raise ValueError(f"Absatz {index + 1}: Person „{who}“ muss mit einem Großbuchstaben beginnen.")
+        stil = b.get("stil") or None
+        if stil and stil not in caps["stile"]:
+            raise ValueError(f"Absatz {index + 1}: unbekannter Stil „{stil}“.")
+        text = " ".join(str(b.get("text") or "").split())
+        unknown = sorted({t for t in _TAG.findall(text) if t.lower() not in allowed})
+        if unknown:
+            raise ValueError(f"Absatz {index + 1}: unbekannte Geräusche {' '.join(unknown)}.")
+        clean += blasen_aus_text(text, stil, who, caps["stile"])
+    if not clean or (len(clean) == 1 and clean[0]["sprecher"] == own and not _TAG.search(clean[0]["text"])
+                     and _bare(clean[0]["text"], caps["stile"]) == _bare(seg["text"], caps["stile"])):
+        entry.pop("blasen", None)
+        entry["text"] = None
+        entry["stil"] = clean[0]["stil"] if clean else entry.get("stil")
+        return
+    entry["blasen"] = clean
+    entry["stil"], entry["text"] = text_aus_blasen(clean, own)
 
 
 def _take_entry(conn: sqlite3.Connection, episode_id: int, nr: int) -> tuple:
@@ -535,9 +694,11 @@ def takes(data: dict | None, index: int) -> tuple:
 # ---------------------------------------------------------------- Vertonung und Export
 
 def teile_fuer_segment(data: dict | None, index: int, server: dict, original: str, nur_take: bool = False,
-                       take: int | None = None) -> list:
+                       take: int | None = None, sprecher: str | None = None) -> list:
     """[(Sprechtext, Zusatzfelder)] für einen Absatz – nur, was dieser Server kann. Stilwechsel ergeben mehrere Teile.
-    nur_take: Regie ist aus, aber der gewählte Take gilt trotzdem (nur Seed). take: anderen als den gewählten Take."""
+    nur_take: Regie ist aus, aber der gewählte Take gilt trotzdem (nur Seed). take: anderen als den gewählten Take.
+    Sprecher-Tags im Sprechtext ([Lena] …) ergeben eigene Teile; deren Sprecher steht in Zusatzfeld „_sprecher“
+    (geht nie an den Server)."""
     caps = faehig(server)
     entry = (data["segmente"][index] if data and index < len(data.get("segmente") or []) else None) or {}
     if not caps:
@@ -550,14 +711,32 @@ def teile_fuer_segment(data: dict | None, index: int, server: dict, original: st
     if tempo:
         seed["pace"] = tempo  # von Hand gesetzt – gilt für alle Teile des Absatzes
     allowed = {t.lower() for t in caps["tags"]}
-    text = entry.get("text") or original
-    out = []
-    for chunk, stil in teile(text, entry.get("stil"), caps["stile"]):
-        chunk = " ".join(_TAG.sub(lambda m: m.group(0) if m.group(0).lower() in allowed else " ", chunk).split())
-        if not chunk:
-            continue
-        extra = {"style": stil} if stil in caps["stile"] else {}
-        out.append((chunk, {**extra, **seed}))
+    own = sprecher or ""
+    if entry.get("blasen"):  # Sprechblasen: Person und Stil stehen je Blase fest
+        out = []
+        for b in entry["blasen"]:
+            chunk = " ".join(_TAG.sub(lambda m: m.group(0) if m.group(0).lower() in allowed else " ",
+                                      _MARK.sub(" ", b.get("text") or "")).split())
+            if not chunk:
+                continue
+            extra = {"style": b["stil"]} if b.get("stil") in caps["stile"] else {}
+            if sprecher and (b.get("sprecher") or own) != own:
+                extra["_sprecher"] = b["sprecher"]
+            out.append((chunk, {**extra, **seed}))
+        return out or [(original, dict(seed))]
+    voices = sprecher_teile(entry["text"], own) if entry.get("text") else [(own, original)]
+    out, stil_start = [], entry.get("stil")
+    for who, part in voices:
+        pieces = teile(part, stil_start, caps["stile"])
+        stil_start = None  # neuer Sprecher beginnt neutral, außer im Sprechtext steht ein Stilwechsel
+        for chunk, stil in pieces:
+            chunk = " ".join(_TAG.sub(lambda m: m.group(0) if m.group(0).lower() in allowed else " ", chunk).split())
+            if not chunk:
+                continue
+            extra = {"style": stil} if stil in caps["stile"] else {}
+            if who != own:
+                extra["_sprecher"] = who
+            out.append((chunk, {**extra, **seed}))
     return out or [(original, dict(seed))]
 
 
@@ -570,7 +749,35 @@ def sprechfassung(parts: list, original: str | None = None) -> dict:
     if parts and parts[0][1].get("pace"):
         out["tempo"] = parts[0][1]["pace"]
     if len(parts) > 1:
-        out["teile"] = [{"text": t, "stil": e.get("style")} for t, e in parts]
+        out["teile"] = [{"text": t, "stil": e.get("style"), **({"sprecher": e["_sprecher"]} if e.get("_sprecher") else {})}
+                        for t, e in parts]
+    return out
+
+
+def sprechblasen(seg: dict, parts: list, stimmen: dict | None = None, nr: int | None = None) -> list:
+    """Absatz → Segmente fürs JSON. Sprecher-Tags im Sprechtext werden eigenständige Segmente mit eigenem Sprecher
+    (und dessen Stimme aus stimmen); ohne Tags bleibt es ein Segment wie bisher."""
+    from . import episodes
+    groups: list = []
+    for text, extra in parts:
+        who = extra.get("_sprecher") or seg["sprecher"]
+        if groups and groups[-1][0] == who:
+            groups[-1][1].append((text, extra))
+        else:
+            groups.append((who, [(text, extra)]))
+    if len(groups) <= 1 and not (groups and groups[0][0] != seg["sprecher"]):
+        return [dict(seg, **sprechfassung(parts, seg["text"]))]
+    out = []
+    for who, chunk in groups:
+        item = dict(seg, sprecher=who, typ="narrator" if episodes._is_narrator(who) else "character")
+        if who != seg["sprecher"] and stimmen and who in stimmen:
+            item.update({k: stimmen[who].get(k) for k in ("server", "stimme", "sprache")})
+        item.update(sprechfassung(chunk))
+        item["hoerspiel_eigen"] = True  # eigene Sprechblase des Hörspiels, nicht im Folgentext
+        if nr is not None:
+            item["absatz"] = nr
+        out.append(item)
+    out[0]["originaltext"] = seg["text"]
     return out
 
 
@@ -594,11 +801,16 @@ def ansicht(conn: sqlite3.Connection, episode_id: int, caps: dict | None) -> dic
     for index, seg in enumerate(ep["segmente"]):
         entry = (data["segmente"][index] if data else None) or {}
         rows.append({"nr": index + 1, "sprecher": seg["sprecher"], "typ": seg["typ"], "text": seg["text"],
+                     "weitere_sprecher": [n for n in sprecher_im_text(entry.get("text")) if n != seg["sprecher"]],
+                     "blasen": blasen_der_zeile(entry, seg),
                      "stil": entry.get("stil"), "tempo": entry.get("tempo") if _hand_tempo(data) else None,
                      "sprechtext": entry.get("text") or seg["text"],
                      "umformuliert": umformuliert(entry.get("text"), seg["text"], caps and caps.get("stile")),
                      "take": takes(data, index)[0], "takes": takes(data, index)[1]})
-    return {"segmente": rows, "stile": caps["stile"], "tempi": caps.get("tempi") or TEMPI, "tags": caps["tags"],
+    personen = list(dict.fromkeys([episodes.NARRATOR] + [b["sprecher"] for r in rows for b in r["blasen"]]
+                                  + [r["sprecher"] for r in rows]))
+    return {"segmente": rows, "personen": personen, "stile": caps["stile"], "tempi": caps.get("tempi") or TEMPI,
+            "tags": caps["tags"],
             "vorhanden": bool(data), "veraltet": bool(stored and not data),
             **({k: data.get(k) for k in ("stufe", "modell", "erstellt", "bearbeitet", "bearbeitet_am", "fehler")}
                if data else {})}

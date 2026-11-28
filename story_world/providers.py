@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -430,27 +431,72 @@ def _delta_of(p: dict, event: dict) -> str:
         return ""
 
 
-def _note(p: dict, event: dict, info: dict | None) -> None:
-    """Merkt Ende-Grund und Länge der reinen Überlegung (Reasoning-Modelle) für verständliche Fehler."""
+def _note(p: dict, event: dict, info: dict | None) -> str:
+    """Merkt Ende-Grund und Länge der reinen Überlegung (Reasoning-Modelle) für verständliche Fehler.
+    Gibt das Stück Überlegung zurück (für die Schleifen-Erkennung)."""
     if info is None or not isinstance(event, dict):
-        return
+        return ""
     try:
         if p["type"] == "anthropic":
             if event.get("type") == "message_delta":
                 info["finish"] = (event.get("delta") or {}).get("stop_reason") or info.get("finish")
-            return
+            return ""
         choice = event["choices"][0]
         delta = choice.get("delta") or {}
-        info["reasoning"] = info.get("reasoning", 0) + len(delta.get("reasoning_content") or delta.get("reasoning") or "")
+        thought = delta.get("reasoning_content") or delta.get("reasoning") or ""
+        thought = thought if isinstance(thought, str) else ""
+        info["reasoning"] = info.get("reasoning", 0) + len(thought)
         info["finish"] = choice.get("finish_reason") or info.get("finish")
+        return thought
     except (KeyError, IndexError, TypeError, AttributeError):
-        return
+        return ""
+
+
+MAX_CALL_SECONDS = 20 * 60  # eine einzelne Antwort, die länger läuft, hängt fast immer – die nächste Wahl springt ein
+LOOP_MSG = "Modell wiederholt sich – Endlosschleife erkannt, Antwort abgebrochen"
+
+
+class _Looping(ProviderError):
+    """Modell hängt in einer Wiederholungsschleife (typisch für kleine lokale Modelle)."""
+
+
+def _looping(text: str) -> bool:
+    """Das Ende der Antwort steht schon mehrfach weiter vorn – oder der Text ist fast nur noch Wiederholung."""
+    if len(text) < 3000:
+        return False
+    if text[-20000:].count(text[-300:]) >= 3:
+        return True
+    tail = text[-8000:].encode("utf-8")
+    return len(tail) >= 8000 and len(zlib.compress(tail, 6)) / len(tail) < 0.12
+
+
+class _Watch:
+    """Beobachtet eine laufende Antwort: Endlosschleife (Text oder Überlegung) und Gesamtdauer."""
+
+    def __init__(self):
+        self.started = time.time()
+        self.parts = {"text": [], "denken": []}
+        self.size = {"text": 0, "denken": 0}
+        self.next = {"text": 4000, "denken": 6000}
+
+    def add(self, kind: str, piece: str) -> None:
+        if not piece:
+            return
+        self.parts[kind].append(piece)
+        self.size[kind] += len(piece)
+        if self.size[kind] >= self.next[kind]:
+            self.next[kind] = self.size[kind] + 2000
+            if _looping("".join(self.parts[kind])):
+                raise _Looping(LOOP_MSG + (" (in der Überlegung)" if kind == "denken" else ""))
+        if time.time() - self.started > MAX_CALL_SECONDS:
+            raise ProviderError(f"zu langsam – nach {MAX_CALL_SECONDS // 60} min noch keine fertige Antwort")
 
 
 def _stream(p: dict, path: str, body: dict, timeout: int, on_chunk, info: dict | None = None) -> str:
     """Server-Sent Events lesen; liefert der Anbieter kein Streaming, wird die normale Antwort genommen."""
     response = _open(p, "POST", path, dict(body, stream=True), timeout)
     parts = []
+    watch = _Watch()
     try:
         with response:
             if "text/event-stream" not in response.headers.get("Content-Type", ""):
@@ -468,10 +514,11 @@ def _stream(p: dict, path: str, body: dict, timeout: int, on_chunk, info: dict |
                     continue
                 if isinstance(event, dict) and event.get("error"):
                     raise ProviderError(f"Anbieter meldet einen Fehler im Stream: {str(event['error'])[:300]}")
-                _note(p, event, info)
+                watch.add("denken", _note(p, event, info))
                 piece = _delta_of(p, event)
                 if piece:
                     parts.append(piece)
+                    watch.add("text", piece)
                     on_chunk(piece)
     except (TimeoutError, OSError) as exc:
         raise ProviderError(f"Verbindung während der Antwort abgebrochen: {exc}")
@@ -606,11 +653,49 @@ class _BudgetUsedUp(ProviderError):
 
 _ADAPT: dict = {}
 _BUDGET: dict = {}  # (Anbieter-URL, Modell) -> gelerntes Token-Budget  # (Anbieter-URL, Modell) -> gelernte Anpassungen, z. B. max_completion_tokens
+_LEARNED = {"geladen": False}
+
+
+def _learned_load() -> None:
+    """Gelernte Budgets und Anpassungen aus dem Fehlerspeicher – einmal je Programmstart, damit nicht jeder Lauf
+    erst denselben Fehlversuch macht."""
+    if _LEARNED["geladen"]:
+        return
+    _LEARNED["geladen"] = True
+    from . import fehlerspeicher
+    for name, value in fehlerspeicher.gelernt_laden().items():
+        kind, _, rest = name.partition("|")
+        base, _, model = rest.partition("|")
+        key = (None if base == "None" else base, model)
+        if kind == "budget" and isinstance(value, int):
+            _BUDGET.setdefault(key, value)
+        elif kind == "adapt" and isinstance(value, list):
+            _ADAPT.setdefault(key, set()).update(value)
+
+
+def _learn(kind: str, key) -> None:
+    from . import fehlerspeicher
+    name = f"{kind}|{key[0]}|{key[1]}"
+    fehlerspeicher.gelernt_speichern(name, _BUDGET.get(key) if kind == "budget" else sorted(_ADAPT.get(key, ())) or None)
+
+
+def _entry_label(entry) -> str:
+    return f"{entry[0]['name']} · {entry[1]}"
+
+
+def ordered_chain(task: str, chain: list | None = None) -> list:
+    """Modellkette der Aufgabe, Modelle mit bekannten Fehlern (Fehlerspeicher) ans Ende gestellt."""
+    from . import fehlerspeicher
+    return fehlerspeicher.ordnen(task, list(chain) if chain is not None else resolve_chain(task), _entry_label)[0]
 
 
 def _adapt(body: dict, error: str) -> str | None:
     """Passt die Anfrage an, wenn der Anbieter einen Parameter ablehnt. Gibt die Anpassung zurück oder None."""
     low = error.lower()
+    if "penalty" in low and ("frequency_penalty" in body or "presence_penalty" in body):
+        body.pop("frequency_penalty", None)
+        body.pop("presence_penalty", None)
+        return "ohne_penalty"  # Anbieter kennt das Mittel gegen Schleifen nicht
     if "max_completion_tokens" in low and "max_tokens" in body:
         body["max_completion_tokens"] = body.pop("max_tokens")
         return "max_completion_tokens"
@@ -646,6 +731,7 @@ def _responses_stream(p: dict, body: dict, timeout: int, on_chunk) -> str:
     from . import chatgpt
     response = _open(p, "POST", "/responses", body, timeout)
     parts, done = [], False
+    watch = _Watch()
     try:
         with response:
             event_name = ""
@@ -668,6 +754,7 @@ def _responses_stream(p: dict, body: dict, timeout: int, on_chunk) -> str:
                     piece = event.get("delta") or ""
                     if piece:
                         parts.append(piece)
+                        watch.add("text", piece)
                         if on_chunk:
                             on_chunk(piece)
                 elif kind == "response.completed":
@@ -696,6 +783,7 @@ def _responses_stream(p: dict, body: dict, timeout: int, on_chunk) -> str:
 
 def _chat_once(p: dict, model: str, messages: list, json_mode: bool, max_tokens: int, temperature: float,
                timeout: int, on_chunk=None, log=None) -> str:
+    _learned_load()
     key = (p.get("base_url"), model)
     if p["type"] == "chatgpt":
         body = _responses_body(model, messages, json_mode and "ohne_json_modus" not in _ADAPT.get(("chatgpt", model), ()))
@@ -704,6 +792,7 @@ def _chat_once(p: dict, model: str, messages: list, json_mode: bool, max_tokens:
         except ProviderError as exc:
             if "text" in body and ("HTTP 400" in str(exc) or "unsupported_capability" in str(exc)):
                 _ADAPT.setdefault(("chatgpt", model), set()).add("ohne_json_modus")
+                _learn("adapt", ("chatgpt", model))
                 if log:
                     log("ChatGPT-Abo lehnt den JSON-Modus ab – neuer Versuch ohne", "warnung")
                 body.pop("text")
@@ -726,6 +815,8 @@ def _chat_once(p: dict, model: str, messages: list, json_mode: bool, max_tokens:
                 body.pop("temperature", None)
             elif change == "ohne_json_modus":
                 body.pop("response_format", None)
+            elif change == "gegen_schleife" and "ohne_penalty" not in _ADAPT.get(key, ()):
+                body["frequency_penalty"], body["presence_penalty"] = 0.6, 0.3  # gelernt: Modell neigt zu Schleifen
 
     budget_key = "max_tokens"
     for change in _ADAPT.get(key, ()):
@@ -743,6 +834,8 @@ def _chat_once(p: dict, model: str, messages: list, json_mode: bool, max_tokens:
             why.append(f"Ende-Grund „{info['finish']}“")
         if info.get("reasoning"):
             why.append(f"{info['reasoning']:,} Zeichen Überlegung".replace(",", "."))
+        if _looping(text):  # vor der Budget-Prüfung: eine Schleife ist kein zu kleines Budget
+            raise _Looping(LOOP_MSG)
         cut = info.get("finish") in ("length", "max_tokens")
         if cut and (not text.strip() or json_mode or info.get("reasoning")):
             raise _BudgetUsedUp(("Leere Antwort" if not text.strip() else "Antwort abgeschnitten")
@@ -762,11 +855,13 @@ def _chat_once(p: dict, model: str, messages: list, json_mode: bool, max_tokens:
             raised = exc
             body[budget_key] = min(64000, int(body[budget_key]) * 4)
             _BUDGET[key] = body[budget_key]
+            _learn("budget", key)
             if log:
                 log(f"{exc} Neuer Versuch mit größerem Budget ({body[budget_key]:,} Token)".replace(",", "."), "warnung")
         except ProviderError as exc:
             if raised and "HTTP 400" in str(exc):
                 _BUDGET.pop(key, None)  # Anbieter erlaubt kein so großes Budget
+                _learn("budget", key)
                 raise ProviderError(f"{raised} Größeres Budget lehnt der Anbieter ab: {str(exc)[:200]}")
             if "HTTP 400" not in str(exc) or p["type"] == "anthropic":
                 raise
@@ -774,6 +869,7 @@ def _chat_once(p: dict, model: str, messages: list, json_mode: bool, max_tokens:
             if not change:
                 raise
             _ADAPT.setdefault(key, set()).add(change)
+            _learn("adapt", key)
             if log:
                 log(f"Modell lehnt Parameter ab – angepasst ({change}), neuer Versuch", "warnung")
     return send(body)
@@ -800,8 +896,14 @@ def complete(messages: list, task: str = "standard", json_mode: bool = True, max
     chain = unique
     if not chain:
         raise ProviderError("Keine KI eingerichtet. Einstellungen → KI-Anbieter und Modelle je Aufgabe.")
+    from . import fehlerspeicher, runs
+    chain, skipped = fehlerspeicher.ordnen(task, chain, _entry_label)
+    for name, info in skipped:
+        log(f"{name} kommt ans Ende der Kette ({info['grund']} – Fehlerspeicher, bis "
+            f"{time.strftime('%d.%m. %H:%M', time.localtime(info['bis']))})", "warnung")
     errors = []
     for number, (provider, model) in enumerate(chain, 1):
+        runs.check_stop()  # gestoppter Auftrag: kein weiterer KI-Aufruf, auch kein Ersatzmodell
         label = f"{provider['name']} · {model}"
         log(f"{number}. Wahl: Anfrage an {label} – warte auf Antwort", "info")
         started = time.time()
@@ -811,10 +913,16 @@ def complete(messages: list, task: str = "standard", json_mode: bool = True, max
             log(f"Antwort von {label}: {len(text):,} Zeichen in {time.time() - started:.1f} s".replace(",", "."), "ok")
             if record:
                 record(label, messages, text, None, time.time() - started)
+            fehlerspeicher.erfolg(task, label)
             return text, label
         except ProviderError as exc:
             if record:
                 record(label, messages, None, str(exc), time.time() - started)
+            fehlerspeicher.fehler(task, label, fehlerspeicher.art_von(str(exc)), str(exc))
+            if isinstance(exc, _Looping) and provider["type"] not in ("anthropic", "chatgpt"):
+                key = (provider.get("base_url"), model)
+                _ADAPT.setdefault(key, set()).add("gegen_schleife")  # nächster Aufruf dieses Modells: Wiederholungsstrafe
+                _learn("adapt", key)
             errors.append(f"{label}: {exc}")
             more = " – nächste Wahl springt ein" if number < len(chain) else ""
             log(f"{number}. Wahl fehlgeschlagen ({label}): {exc}{more}", "fehler")

@@ -8,6 +8,7 @@ Schritte enthalten keine Geheimnisse; Prompt und Rohantwort (können Backstage e
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -17,6 +18,63 @@ LIVE: dict = {}
 _LOCK = threading.Lock()
 _CURRENT = threading.local()  # Stapel der Läufe dieses Threads – für den Lauf-Bezug im Änderungsprotokoll
 EXPECTED_CHARS = 6000  # grobe Erwartung für die Fortschrittsschätzung beim Mitschreiben
+STOPS: dict = {}  # Auftrag (job_id) → Event; gesetzt, wenn du den Auftrag stoppst
+_JOB = threading.local()  # Auftrag dieses Threads und seine noch offenen Läufe
+
+
+class Gestoppt(BaseException):
+    """Du hast den Auftrag gestoppt. Bewusst keine Exception: die Zweige, die KI-Fehler lösen (Ersatzmodell,
+    Korrekturrunde, „Messung ist Beiwerk“), dürfen einen Stopp nicht abfangen und einfach weitermachen."""
+
+
+def bind_job(job_id: int) -> None:
+    """Thread arbeitet ab jetzt für diesen Auftrag – alle Läufe darin sind über den Auftrag stoppbar."""
+    _JOB.id, _JOB.open = job_id, []
+    with _LOCK:
+        STOPS[job_id] = threading.Event()
+
+
+def request_stop(job_id: int) -> bool:
+    with _LOCK:
+        event = STOPS.get(job_id)
+    if event is None:
+        return False
+    event.set()
+    return True
+
+
+def stop_requested(job_id: int | None = None) -> bool:
+    jid = job_id if job_id is not None else getattr(_JOB, "id", None)
+    if jid is None:
+        return False
+    with _LOCK:
+        event = STOPS.get(jid)
+    return bool(event and event.is_set())
+
+
+def check_stop() -> None:
+    """An sicheren Stellen: vor jedem KI-Aufruf, bei jedem Schritt, beim Mitschreiben der Antwort."""
+    if stop_requested():
+        raise Gestoppt("Von dir gestoppt.")
+
+
+def release_job(reason: str = "Von dir gestoppt.") -> None:
+    """Auftrag beendet: noch offene Läufe (nach einem Stopp) als abgebrochen schließen."""
+    jid = getattr(_JOB, "id", None)
+    with _LOCK:
+        STOPS.pop(jid, None)
+    for run in list(getattr(_JOB, "open", None) or []):
+        try:
+            if run.path and os.path.exists(run.path):  # Prüfwelt kann schon gelöscht sein
+                run.steps.append({"zeit": _now(), "text": f"Abgebrochen: {reason}", "stufe": "fehler",
+                                  "sekunden": round(time.time() - run.started, 1)})
+                run.finish("abgebrochen", error=reason)
+        except Exception:  # noqa: BLE001 – Aufräumen darf nie scheitern
+            pass
+        with _LOCK:
+            LIVE.pop(run.key, None)
+    _JOB.id, _JOB.open = None, []
+    _CURRENT.stack = []
 
 
 def _db_path(conn: sqlite3.Connection) -> str:
@@ -58,6 +116,9 @@ def _json(value) -> str | None:
 class Run:
     def __init__(self, conn: sqlite3.Connection, art: str, ziel: str, aufgabe: str, auftrag: str,
                  impulse_id: int | None = None, job_id: int | None = None):
+        check_stop()
+        if job_id is None:
+            job_id = getattr(_JOB, "id", None)
         self.path = _db_path(conn)
         self.started = time.time()
         self.steps: list = []
@@ -76,6 +137,9 @@ class Run:
         with _LOCK:
             LIVE[self.key] = {"run_id": self.id, "job_id": job_id, "progress": 0, "phase": "startet",
                               "chars": 0, "text": "", "path": self.path}
+        opened = getattr(_JOB, "open", None)
+        if opened is not None:
+            opened.append(self)
 
     def _live(self, **fields):
         with _LOCK:
@@ -83,6 +147,7 @@ class Run:
                 LIVE[self.key].update(fields)
 
     def step(self, text: str, progress: int | None = None, level: str = "info") -> None:
+        check_stop()
         if progress is not None:
             self.progress = max(self.progress, min(100, int(progress)))
         self.steps.append({"zeit": _now(), "text": text, "stufe": level,
@@ -93,6 +158,7 @@ class Run:
 
     def chunk(self, piece: str) -> None:
         """Mitlaufende Antwort der KI (Streaming)."""
+        check_stop()  # bricht den Stream sofort ab
         with _LOCK:
             state = LIVE.get(self.key)
             if state is None:
@@ -160,6 +226,9 @@ class Run:
                 json.dumps(self.steps, ensure_ascii=False), self.id))
         with _LOCK:
             LIVE.pop(self.key, None)
+        opened = getattr(_JOB, "open", None)
+        if opened and self in opened:
+            opened.remove(self)
         stack = getattr(_CURRENT, "stack", None)
         if stack and self.id in stack:
             stack.reverse()
@@ -203,6 +272,8 @@ def _row(row: sqlite3.Row, live: dict, reveal: bool, detail: bool) -> dict:
     if out["status"] == "laeuft":
         if state:
             out["progress"], out["phase"], out["chars"] = state["progress"], state["phase"], state["chars"]
+            out["job_id"] = state.get("job_id")
+            out["stoppt"] = stop_requested(state.get("job_id")) if state.get("job_id") else False
             if detail and reveal:
                 out["live_text"] = state["text"]
         else:
@@ -295,6 +366,9 @@ _STEP_RULES = [
     (r"Wahl: Anfrage an |: Antwort von |Kontext fertig|^Fertig$|^Auftrag angenommen", None, None, None),
     (r"Wahl fehlgeschlagen", "?", "ersatzmodell", "eingriff"),
     (r"Antwort unvollständig .*Korrekturrunde", "?", "korrektur", "eingriff"),
+    (r"kein gültiges JSON .*→|JSON automatisch repariert|JSON nach Korrekturrunde gültig|Gültiges JSON von ",
+     "?", "korrektur", "eingriff"),
+    (r"Ausweichen auf nächste Wahl", "?", "ersatzmodell", "eingriff"),
     (r"^Szenario \d+ aus deiner Wahl", "szenario", "entscheidung", "mensch"),
     (r"^Szenarien warten auf deine Wahl", "szenario", "entscheidung", "mensch"),
     (r"^Szenario \d+ verworfen", "szenario", "eingriff", "eingriff"),
