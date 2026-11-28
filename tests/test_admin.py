@@ -496,9 +496,11 @@ class WebTests(unittest.TestCase):
         self.assertEqual(proposals[0]["status"], "offen")
         self.assertEqual(self.call("GET", f"/api/w/{slug}/impulses")[1]["impulse"][0]["status"], "vorschlag")
         code, rep = self.call("POST", f"/api/w/{slug}/proposals/{proposals[0]['id']}/uebernehmen", {})
-        self.assertEqual((code, rep["angelegt"]), (200, 1))
+        # Gleicher Ort noch einmal vorgeschlagen: wird nicht doppelt angelegt, sondern der vorhandene ergänzt
+        self.assertEqual((code, rep["angelegt"], rep["fehlgeschlagen"]), (200, 0, 0))
+        self.assertIn("gibt es schon", " ".join(rep["hinweise"]))
         rows = self.call("GET", f"/api/w/{slug}/rows/locations")[1]["rows"]
-        self.assertEqual([r["name"] for r in rows], ["Neu-Ort", "Neu-Ort"])
+        self.assertEqual([r["name"] for r in rows], ["Neu-Ort"])
         self.assertEqual(rows[0]["created_by"], "ki")
         impulses = self.call("GET", f"/api/w/{slug}/impulses")[1]["impulse"]
         self.assertEqual(impulses[0]["status"], "eingearbeitet")
@@ -718,6 +720,7 @@ class PlanAusfuehrbarTests(unittest.TestCase):
 class EpisodePipelineTests(unittest.TestCase):
     def test_produce_episode_end_to_end(self):
         from story_world import episodes, runs, worlds
+        FakePipelineLLM.calls.clear()  # Klassenliste – andere Tests haben schon Aufrufe hinterlassen
         server = HTTPServer(("127.0.0.1", 0), FakePipelineLLM)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         with tempfile.TemporaryDirectory() as tmp:

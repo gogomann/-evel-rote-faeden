@@ -3092,7 +3092,7 @@ async function regieEditor(id) {
   tags.style.top = `${top}px`;  // Leiste bleibt unter dem Kopf stehen, solange der Editor sichtbar ist
   const status = $("#regie-status");
   let queue = Promise.resolve(), pending = 0, last = null;
-  const bare = (t) => t.replace(/<[^<>\n]{1,40}>/g, "").replace(/\[[^\[\]\n]{1,40}\]/g, "").replace(/\s+/g, "");
+  const bare = (t) => t.replace(/<[^<>\n]{1,40}>/g, "").replace(/\[[^\[\]\n]{1,40}\]/g, "").replace(/[„“”"»«‚‘]/g, "").replace(/\s+/g, "");
   const paras = () => [...box.querySelectorAll("tbody[data-rnr]")];
   const blasenOf = (tb) => [...tb.querySelectorAll("tr[data-rb]")].map((tr) => ({
     sprecher: $("[data-bw]", tr).value, stil: $("[data-bs]", tr).value, text: $("[data-bt]", tr).value.trim() }));

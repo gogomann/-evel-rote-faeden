@@ -103,6 +103,134 @@ def parse_segments(text: str) -> list:
     return [s for seg in segments if seg["text"] for s in _split_inline(seg) if s["text"]]
 
 
+# Wörtliche Rede im Erzähler-Absatz („Sarn lächelt und sagt: „…““ / „„…“, sagt Sarn“): Modelle halten das Format
+# [Name] nicht immer ein. Der Code ordnet die Rede der Figur zu, wenn ein Name direkt mit einem Redeverb steht –
+# sonst bleibt sie beim Erzähler (lieber keine als eine falsche Zuordnung).
+SPEECH_VERB = (r"(?:sag(?:t|te|ten|st|en)|sprach|spricht|antwort\w*|frag(?:t|te|ten|st)|flüster\w*|ruft|rief|"
+               r"murmel\w*|meint(?:e|en)?|erwider\w*|entgegne\w*|wisper\w*|raunt\w*|zischt\w*|brummt\w*|knurrt\w*|"
+               r"schreit|schrie|keucht\w*|stammel\w*|haucht\w*|seufzt\w*|stöhnt\w*|lacht(?:e|en)?|kichert\w*|"
+               r"erklärt\w*|bestätigt\w*|wiederholt\w*|befahl|befiehlt|warnt\w*|gesteht|gestand|verspricht|versprach|"
+               r"verkündet\w*|murrt\w*|protestiert\w*|widerspricht|widersprach|säuselt\w*|krächzt\w*|grummelt\w*|"
+               r"nuschelt\w*|schnaubt\w*|ergänzt\w*|korrigiert\w*|bittet|bat|fügte?|setzte?|unterbrach|unterbricht)"
+               r"(?![\wÄÖÜäöüß])")
+_OPEN_QUOTES = "„\"»“"
+_CLAUSE_END = re.compile(r"[.!?…;]|[“”\"«](?=\s)")
+_LEAD = re.compile(r"(?:\s*(?:\[[a-z][a-z-]*\]|<[^<>\n]{1,40}>))*\s*$")  # Stil-/Geräusch-Tags direkt vor der Rede
+_NAME_L, _NAME_R = r"(?<![\wÄÖÜäöüß])", r"(?![\wÄÖÜäöüß])"
+
+
+def speaker_names(conn: sqlite3.Connection, plan: dict | None = None, segments: list | None = None) -> dict:
+    """Name im Text → Sprecher-Kennung: Figuren des Kanons (Name, Vorname), neue Figuren aus der Vorbereitung des
+    Plans und Sprecher, die im Text schon vorkommen. Kennung ist der Vorname (wie in [Lena]), außer der Text nutzt
+    schon eine andere."""
+    used = {s["sprecher"] for s in segments or [] if not _is_narrator(s["sprecher"])}
+    pairs = []
+    try:
+        pairs += [(r[0], r[1]) for r in conn.execute("SELECT name, first_name FROM characters")]
+    except sqlite3.Error:
+        pass
+    for op in (plan or {}).get("vorbereitung") or []:
+        if isinstance(op, dict) and op.get("tabelle") == "characters" and isinstance(op.get("felder"), dict):
+            pairs.append((op["felder"].get("name"), op["felder"].get("first_name")))
+    out = {name: name for name in used}
+    for name, first in pairs:
+        name, first = str(name or "").strip(), str(first or "").strip()
+        label = next((n for n in (name, first) if n in used), None) or first or (name.split()[0] if name else "")
+        for alias in {name, first} - {""}:
+            if len(alias) >= 2 and alias[:1].isupper():
+                out.setdefault(alias, label)
+    return out
+
+
+def episode_speakers(conn: sqlite3.Connection, episode_id: int) -> dict:
+    """speaker_names für eine gespeicherte Folge (mit den neuen Figuren aus ihrem Plan)."""
+    row = conn.execute("SELECT plan, text FROM episodes WHERE id = ?", (episode_id,)).fetchone()
+    if row is None:
+        return {}
+    try:
+        plan = json.loads(row[0]) if row[0] else {}
+    except ValueError:
+        plan = {}
+    return speaker_names(conn, plan if isinstance(plan, dict) else {}, parse_segments(row[1] or ""))
+
+
+def _names_regex(names: dict) -> str | None:
+    if not names:
+        return None
+    return _NAME_L + "(?P<name>" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) + ")" + _NAME_R
+
+
+def _speaker_before(clause: str, names: dict, rx: str) -> str | None:
+    """Sprecher aus dem Satzteil vor der Rede: „Sarn lächelt und sagt:“, „Iva antwortet kurz, etwas genervt:“.
+    Ohne Redeverb oder bei mehreren Namen ohne klare Stellung: keiner."""
+    if not re.search(rf"{_NAME_L}(?i:{SPEECH_VERB})", clause):
+        return None
+    labels = {names[m.group("name")] for m in re.finditer(rx, clause)}
+    if len(labels) == 1:
+        return labels.pop()
+    near = re.search(rf"(?i:{SPEECH_VERB})\s+{rx}", clause)  # „… sagte Sarn zu Iva:“
+    if near:
+        return names[near.group("name")]
+    first = re.match(rx, clause.lstrip(" ,–-"))  # Satz beginnt mit dem Namen: Subjekt
+    return names[first.group("name")] if first else None
+
+
+def _speaker_after(rest: str, names: dict, rx: str) -> str | None:
+    """Sprecher aus dem Begleitsatz nach der Rede: „„…“, sagt Sarn“ / „„…“ flüsterte Iva leise“."""
+    m = re.match(rf"\s*[,–-]?\s*(?i:{SPEECH_VERB})\s+(?:\w+\s+)?{rx}", rest)
+    return names[m.group("name")] if m else None
+
+
+def attribute_speech(text: str, names: dict) -> tuple:
+    """Setzt vor wörtliche Rede in Erzähler-Absätzen den Sprecher-Tag ([Sarn] „…“), wo die Figur eindeutig genannt
+    ist; die Absätze teilt danach parse_segments. Gibt (Text, zugeordnet, unklar) zurück. Saubere Absätze und Rede, die
+    schon einen Tag hat, bleiben unverändert. Geht auch für Hörspiel-Sprechtext mit Geräusch- und Stil-Tags."""
+    rx = _names_regex(names)
+    lines, given, unclear = [], 0, 0
+    for line in (text or "").split("\n"):
+        match = SEGMENT_RE.match(line)
+        body = match.group(2) if match else ""
+        if not match or not _is_narrator(match.group(1).strip()) or not any(q in body for q in _OPEN_QUOTES):
+            lines.append(line)
+            continue
+        out, pos, speaking = [], 0, None  # speaking: Figur, deren Rede-Abschnitt gerade offen ist
+        while True:
+            opener = min((i for i in (body.find(q, pos) for q in _OPEN_QUOTES) if i >= 0), default=-1)
+            if opener < 0:
+                break
+            end = min((i for i in (body.find(c, opener + 1) for c in QUOTE_CLOSE.get(body[opener], "\""))
+                       if i >= 0), default=-1)
+            if end < 0:
+                break
+            head = body[pos:opener]
+            tags = re.findall(r"\[([A-ZÄÖÜ][^\]\n]{0,39})\]", head)
+            if tags:
+                speaking = None if _is_narrator(tags[-1]) else tags[-1]
+            cut = _LEAD.search(head).start()
+            tagged = re.search(r"\[[A-ZÄÖÜ][^\]\n]{0,39}\]$", head[:cut].rstrip())
+            ends = [m.end() for m in _CLAUSE_END.finditer(body, 0, opener)]
+            clause = body[max(ends) if ends else 0:opener]
+            who = None if tagged or not rx else (_speaker_after(body[end + 1:end + 80], names, rx)
+                                                  or _speaker_before(clause, names, rx))
+            # „Rede,“ sagte sie, „mehr Rede“: gleiche Figur spricht weiter – sonst beendet [Erzähler] die offene Rede
+            stop = (not who and not tagged and speaking and pos
+                    and (re.search(r"[.!?…;]", head) or len(head.strip()) > 60))
+            if who or stop:
+                mark = who or NARRATOR
+                out.append(f"{head[:cut].rstrip()} [{mark}]{head[cut:] if head[cut:].strip() else ' '}")
+                speaking = who
+                given += 1 if who else 0
+            else:
+                out.append(head)
+            if not who and not tagged and not (speaking and not stop):
+                unclear += 1
+            out.append(body[opener:end + 1])
+            pos = end + 1
+        out.append(body[pos:])
+        lines.append(line[:match.start(2)] + "".join(out))
+    return "\n".join(lines), given, unclear
+
+
 def word_count(text: str) -> int:
     return len(re.findall(r"\w+", SEGMENT_RE.sub(r"\2", text or "")))
 
@@ -308,14 +436,45 @@ def _parse_json(run, text: str, task: str, label: str, validate) -> tuple:
     return data, errors, bool(notes)
 
 
-def _ask_json(run, messages, task, low, high, expected, label, validate, chain=None, **kw) -> dict:
+def _ask_json(run, messages, task, low, high, expected, label, validate, chain=None, hints=None, **kw) -> dict:
     """JSON-Antwort mit Reparatur-Ablauf: Code-Reparatur, eine Korrekturrunde, danach die nächste Wahl der
-    Modellkette. Wie es lief, landet in der Qualitätsmessung (Format-Treue)."""
+    Modellkette. Wie es lief, landet in der Qualitätsmessung (Format-Treue). hints(data) → inhaltliche Hinweise, die
+    eine eigene Korrekturrunde bekommen, aber nie zum Abbruch führen (den Rest löst danach der Code)."""
+    text, data = _ask_json_form(run, messages, task, low, high, expected, label, validate, chain, **kw)
+    if hints is None:
+        return data
+    found = hints(data)
+    if not found:
+        return data
+    rule = ("Inhaltliche Mängel (z. B. Figuren, die es nicht gibt) bekommen eine Korrekturrunde beim selben Modell; "
+            "was danach noch offen ist, löst der Code – kein Abbruch.")
+    run.step(f"{label}: {'; '.join(found)} → Korrekturrunde", None, "warnung")
+    _ev(run, _phase(task), "korrektur", f"{label}: inhaltlicher Mangel → Korrekturrunde", regel=rule, ausgang="eingriff",
+        ergebnis={"hinweise": found[:8], "modell": run.model_used}, call_id=getattr(run, "last_call_id", None))
+    corr = messages + [{"role": "assistant", "content": text},
+                       {"role": "user", "content": "Hinweis: " + "; ".join(found)
+                        + "\nAntworte erneut, nur mit dem vollständigen, korrigierten JSON-Objekt."}]
+    try:
+        text = _ask(run, corr, task, True, low, high, expected, label, chain=chain, **kw)
+        fixed, errors, _ = _parse_json(run, text, task, label, validate)
+    except EpisodeError as exc:
+        fixed, errors = None, [str(exc)]
+    left = hints(fixed) if not errors else found
+    better = not errors and len(left) <= len(found)
+    _ev(run, _phase(task), "korrektur", f"{label}: nach Korrektur " + ("in Ordnung" if better and not left else
+        "noch offen – der Code löst den Rest" if better else "unbrauchbar – erste Fassung bleibt, der Code löst den Rest"),
+        regel=rule, ausgang="ok" if better and not left else "warnung", ergebnis={"offen": left[:8], "fehler": errors[:8]},
+        call_id=getattr(run, "last_call_id", None))
+    return fixed if better else data
+
+
+def _ask_json_form(run, messages, task, low, high, expected, label, validate, chain=None, **kw) -> tuple:
+    """(letzte Rohantwort, Daten) – Form-Reparatur: Code, Korrekturrunde, nächste Wahl der Modellkette."""
     text = _ask(run, messages, task, True, low, high, expected, label, chain=chain, **kw)
     data, errors, repaired = _parse_json(run, text, task, label, validate)
     if not errors and repaired:
         _note_format(run, task, label, run.model_used, 0.5)
-        return data
+        return text, data
     if errors:
         first_model = run.model_used
         run.step(f"{label}: Antwort unvollständig ({'; '.join(errors)}) → Korrekturrunde", None, "warnung")
@@ -350,7 +509,7 @@ def _ask_json(run, messages, task, low, high, expected, label, validate, chain=N
                 if not errors:
                     _ev(run, _phase(task), "korrektur", f"{label}: mit {other} gültig", ausgang="ok",
                         call_id=getattr(run, "last_call_id", None))
-                    return data
+                    return text, data
         if errors:
             run.set_response(text, run.model_used or "")  # Rohantwort bleibt für die Fehlersuche erhalten
             _ev(run, _phase(task), "korrektur", f"{label}: auch nach Korrektur und Ausweichmodellen ungültig – Abbruch",
@@ -360,9 +519,9 @@ def _ask_json(run, messages, task, low, high, expected, label, validate, chain=N
         _note_format(run, task, label, first_model, 0.5)
         _ev(run, _phase(task), "korrektur", f"{label}: nach Korrektur gültig", ausgang="ok",
             call_id=getattr(run, "last_call_id", None))
-        return data
+        return text, data
     _note_format(run, task, label, run.model_used, 1.0)
-    return data
+    return text, data
 
 
 def _note_format(run, task: str, label: str, model: str | None, value: float) -> None:
@@ -431,6 +590,9 @@ Regeln:
 - Vergangenheit ist kanon-gesperrt: ergänzen ja, widersprechen nein.
 - Nutze vorhandene Stränge und Figuren. Fehlt etwas (z. B. noch gar keine Figuren oder Stränge), lege es unter
   "vorbereitung" an – im selben Format wie Vorschläge des Weltenbauers (nur "anlegen" oder leere Felder "ergaenzen").
+- "figuren" = alle Figuren, die in der Folge handeln oder sprechen (mindestens die Figur aus dem Einstieg). Bestehende
+  nur mit ihrer id aus dem Kanon; NEUE Figuren unter "vorbereitung" mit "aktion": "anlegen" und "ref" anlegen und hier
+  per {{"ref": "<kurzname>"}} besetzen. Nie eine id erfinden – "ergaenzen" gilt nur für Datensätze, die es schon gibt.
 - Passiert zu wenig, streue Einschübe aus dem Sammelsurium ein (ihre ids unter "einschuebe").
 - Kapitel: {kapitel} Kapitel mit zusammen etwa {woerter} Wörtern. Jedes Kapitel gehört zu "anfang", "mitte" oder "ende"
   (bei nur einem Kapitel: "ganz" – es enthält alle drei Teile).
@@ -498,30 +660,141 @@ def _validate_plan(plan: dict) -> list:
     return errors
 
 
+def _exists(conn, table: str, row_id) -> bool:
+    return isinstance(row_id, int) and conn.execute(f"SELECT 1 FROM {table} WHERE id = ?", (row_id,)).fetchone() is not None
+
+
+def _remap(entry, table: str, replaced: dict):
+    """Plan-Verweis {"id": erfundene id} auf das umbiegen, was die Vorbereitung daraus gemacht hat (@ref oder id)."""
+    if isinstance(entry, dict) and isinstance(entry.get("id"), int):
+        target = (replaced or {}).get(f"{table}:{entry['id']}")
+        if isinstance(target, str) and target.startswith("@"):
+            return {"ref": target[1:]}
+        if isinstance(target, int):
+            return {"id": target}
+    return entry
+
+
+def _figure_entry(conn, entry, refs: dict):
+    """Eintrag aus „figuren“ in die Form {"id"} bzw. {"ref"} bringen; auch Namen („Iva“, {"name": "Iva"}) werden
+    erkannt. None = lässt sich keiner Figur zuordnen."""
+    if isinstance(entry, int) and not isinstance(entry, bool):
+        entry = {"id": entry}
+    elif isinstance(entry, str):
+        entry = {"ref": entry}
+    if not isinstance(entry, dict):
+        return None
+    if isinstance(entry.get("id"), int):
+        return {"id": entry["id"]} if _exists(conn, "characters", entry["id"]) else None
+    for key in ("ref", "name", "figur"):
+        value = entry.get(key)
+        if not value:
+            continue
+        ref = service.ref_name(refs, value)
+        if ref is not None:
+            return {"ref": ref}
+        existing = service.find_by_title(conn, "characters", str(value))
+        if existing:
+            return {"id": existing}
+    return None
+
+
+def _probe(conn, plan: dict) -> dict:
+    """Vorbereitung des Plans probeweise ausführen (wird zurückgenommen) – Bericht mit refs und ersetzten ids."""
+    prep = plan.get("vorbereitung") or []
+    return service.check_operations(conn, prep) if prep else {"refs": {}, "fehler_refs": {}, "ersetzt": {}, "hinweise": []}
+
+
 def _plan_errors(conn, plan) -> list:
-    """Ist der Plan ausführbar? Prüft den Strang gegen die Datenbank und spielt die Vorbereitung probeweise durch
-    (wird zurückgenommen). Fehler gehen in die Korrekturrunde des Planers – so fällt es vor dem Speichern auf."""
+    """Ist der Plan ausführbar? Spielt die Vorbereitung probeweise durch und prüft den Strang gegen die Datenbank.
+    Erfundene ids, die die Vorbereitung ersetzt, biegt der Code im Plan um. Fehler gehen in die Korrekturrunde des
+    Planers – so fällt es vor dem Speichern auf."""
     if not isinstance(plan, dict):
         return []
-    strang = plan.get("strang") if isinstance(plan.get("strang"), dict) else {}
+    report = _probe(conn, plan)
+    plan["strang"] = _remap(plan.get("strang"), "threads", report["ersetzt"])
+    strang = plan["strang"] if isinstance(plan.get("strang"), dict) else {}
     if isinstance(strang.get("id"), int):
-        if not conn.execute("SELECT 1 FROM threads WHERE id = ?", (strang["id"],)).fetchone():
+        if not _exists(conn, "threads", strang["id"]):
             return [f"strang id {strang['id']} existiert nicht – bestehende id nehmen oder neuen Strang mit ref anlegen"]
-        return []
-    prep = plan.get("vorbereitung") or []
-    if not prep or not strang.get("ref"):
-        return []
-    report = service.check_operations(conn, prep)
-    reason = report["fehler_refs"].get(str(strang["ref"]))
-    if reason:
-        return [f"Strang (ref {strang['ref']}) ließe sich nicht anlegen: {reason}"]
-    if str(strang["ref"]) not in report["refs"]:
-        return [f"Strang (ref {strang['ref']}) ließe sich nicht anlegen: " + " ".join(report["hinweise"])]
+    elif strang.get("ref"):
+        reason = report["fehler_refs"].get(str(strang["ref"]))
+        if reason or service.ref_id(report["refs"], strang["ref"]) is None:
+            return [f"Strang (ref {strang['ref']}) ließe sich nicht anlegen: "
+                    + (reason or " ".join(report["hinweise"]) or "kein passender Eintrag in vorbereitung")]
     return []
+
+
+def _figures(conn, plan: dict) -> tuple:
+    """Besetzung des Plans prüfen: (zuordenbare Einträge als {"id"}/{"ref"}, nicht zuordenbare Einträge, refs der
+    probeweise ausgeführten Vorbereitung)."""
+    report = _probe(conn, plan)
+    cast, missing = [], []
+    for entry in plan.get("figuren") or []:
+        fixed = _figure_entry(conn, _remap(entry, "characters", report["ersetzt"]), report["refs"])
+        if fixed is None:
+            missing.append(entry)
+        elif fixed not in cast:
+            cast.append(fixed)
+    return cast, missing, report["refs"]
+
+
+def figure_hints(conn, plan) -> list:
+    """Inhaltliche Hinweise zur Besetzung für die Korrekturrunde des Planers (kein Abbruchgrund – was danach noch
+    offen ist, löst settle_figures per Code)."""
+    if not isinstance(plan, dict):
+        return []
+    cast, missing, _ = _figures(conn, plan)
+    if missing:
+        return [f"figuren {', '.join(json.dumps(m, ensure_ascii=False) for m in missing)} gibt es nicht – bestehende "
+                "Figuren nur mit ihrer id aus dem Kanon; neue Figuren unter vorbereitung mit \"aktion\": \"anlegen\" "
+                "und \"ref\" anlegen und hier per {\"ref\": …} besetzen (nie eine id erfinden)"]
+    if not cast:
+        return ["figuren ist leer – alle Figuren besetzen, die handeln oder sprechen (bestehende per id, neue per ref "
+                "unter vorbereitung anlegen)"]
+    return []
+
+
+def settle_figures(conn, run, plan: dict) -> None:
+    """Letzte Stufe vor der Vorbereitung (Code, ohne KI): Figuren in die Form {"id"}/{"ref"} bringen, nicht zuordenbare
+    weglassen; bleibt niemand übrig, wird die Einstiegsfigur besetzt – vorhanden per id, sonst neu angelegt."""
+    cast, missing, refs = _figures(conn, plan)
+    added = None
+    if not cast:
+        entry = plan.get("einstieg") if isinstance(plan.get("einstieg"), dict) else {}
+        name = str(entry.get("figur") or "").strip()
+        fixed = _figure_entry(conn, {"name": name}, refs) if name else None
+        if fixed:
+            cast = [fixed]
+        elif name:
+            plan.setdefault("vorbereitung", []).append(
+                {"aktion": "anlegen", "tabelle": "characters", "ref": name, "felder": {"name": name}})
+            cast, added = [{"ref": name}], name
+    plan["figuren"] = cast
+    if missing or added:
+        text = (f"Besetzung: {len(missing)} Figur(en) ohne Datensatz weggelassen" if missing else "Besetzung")
+        text += f"; Einstiegsfigur „{added}“ neu angelegt" if added else ""
+        run.step(text, 13, "warnung")
+        _ev(run, "vorbereitung", "eingriff", text, ausgang="eingriff",
+            regel="Figuren, die sich keinem Datensatz zuordnen lassen, fallen weg; ist danach niemand besetzt, wird die "
+                  "Einstiegsfigur besetzt (vorhanden per Name, sonst neu angelegt).",
+            ergebnis={"weggelassen": missing, "neu": added})
+
+
+def _repair_plan(plan) -> None:
+    """Formfehler im Plan, die der Code selbst richten kann: Teile der Kapitel (erstes = anfang, letztes = ende)."""
+    chapters = [k for k in plan.get("kapitel") or [] if isinstance(k, dict)] if isinstance(plan, dict) else []
+    if len(chapters) == 1:
+        chapters[0]["teil"] = "ganz"
+    elif len(chapters) > 1:
+        chapters[0]["teil"], chapters[-1]["teil"] = "anfang", "ende"
+        for k in chapters[1:-1]:
+            k["teil"] = "mitte"
 
 
 def plan_check(conn, plan) -> list:
     """Form und Ausführbarkeit eines Plans (auch für Szenarien)."""
+    _repair_plan(plan)
     return _validate_plan(plan) or _plan_errors(conn, plan)
 
 
@@ -608,18 +881,27 @@ def _plan_task(conn, run, wish: str, thread_id: int | None) -> str:
             task += (f"\nWähle ein passendes Genre (Feld \"genre_id\") aus: {options}. Berücksichtige Strang, Wunsch, "
                      "Publikum und Lieblingsgenres aus dem Erzählprofil.")
     if wish.strip():
-        task += f"\nWunsch des Hörers (frei, keine feste Regel): {wish.strip()}"
+        task += ("\nWUNSCH DES HÖRERS (verbindlich für diese " + ("Geschichte" if _is_story(run) else "Folge")
+                 + ": Handlung, Figuren und Ton daraus übernehmen; Kanon und Weltregeln gelten weiter):\n" + wish.strip())
         memory = retrieval.search(conn, wish, reveal=True, limit=6)
         if memory:
-            task += "\nPassende ältere Folgen/Fakten:\n" + "\n".join(f"- {m['titel']}: {m['auszug']}" for m in memory)
+            task += (("\nHintergrund aus dem Kanon (nur nutzen, wo der Wunsch es braucht – nicht nacherzählen, "
+                      "keine Figuren daraus übernehmen, die der Wunsch nicht verlangt):\n" if _is_story(run)
+                      else "\nPassende ältere Folgen/Fakten:\n")
+                     + "\n".join(f"- {m['titel']}: {m['auszug']}" for m in memory))
     return task
 
 
 def _plan_messages(conn, run, wish: str, thread_id: int | None, words: int, chain=None, extra: str = "",
                    system_extra: str = "") -> list:
     chapters = max(1, round(words / CHAPTER_WORDS))
-    system = (PLANNER_PROMPT.format(style=_style(run), kapitel=chapters, woerter=words) + llm._schema_description()
-              + system_extra)
+    system = PLANNER_PROMPT.format(style=_style(run), kapitel=chapters, woerter=words)
+    if _is_story(run):  # eigenständige Geschichte: kein „nächste Folge“, keine Überleitung
+        system = (system.replace("Plane die NÄCHSTE Folge.", "Plane eine EIGENSTÄNDIGE GESCHICHTE (siehe FORM).")
+                  .replace("danach leitet die Folge zur nächsten über.", "geschlossen, ohne Überleitung.")
+                  .replace('"Wie die Folge endet und in die nächste überleitet"',
+                           '"Schlussbild der Geschichte (geschlossen, keine Überleitung)"'))
+    system += llm._schema_description() + system_extra
     task = _plan_task(conn, run, wish, thread_id) + extra
     context = None
     if _cascade(run):
@@ -654,7 +936,8 @@ def _plan(conn, run, wish: str, thread_id: int | None, words: int, chain=None, e
         extra = ('\nZusätzlich im JSON: "wendung": "die geplante Überraschung in einem Satz (wird nicht gezeigt)", '
                  f'"abweichung": {_deviation(run)}')
     messages = _plan_messages(conn, run, wish, thread_id, words, chain, extra=extra_task, system_extra=extra)
-    return _ask_json(run, messages, "planer", 5, 12, 4000, "Planer", lambda d: plan_check(conn, d), chain=chain)
+    return _ask_json(run, messages, "planer", 5, 12, 4000, "Planer", lambda d: plan_check(conn, d), chain=chain,
+                     hints=lambda d: figure_hints(conn, d))
 
 
 def _apply_preparation(conn, run, plan: dict) -> tuple:
@@ -675,6 +958,9 @@ def _apply_preparation(conn, run, plan: dict) -> tuple:
     except service.ValidationError as exc:
         report = {"angelegt": 0, "ergaenzt": 0, "fehlgeschlagen": len(ops), "hinweise": [str(exc)], "refs": {}}
     refs = report.get("refs", {})
+    replaced = report.get("ersetzt") or {}
+    plan["strang"] = _remap(plan.get("strang"), "threads", replaced)
+    plan["figuren"] = [_remap(f, "characters", replaced) for f in plan.get("figuren") or []]
     thread = _resolve(plan["strang"], refs, "threads", conn)
     if not thread:
         conn.execute("ROLLBACK TO vorbereitung")
@@ -700,21 +986,25 @@ def _resolve(entry, refs: dict, table: str, conn) -> int | None:
     if not isinstance(entry, dict):
         return None
     if isinstance(entry.get("id"), int):
-        found = conn.execute(f"SELECT id FROM {table} WHERE id = ?", (entry["id"],)).fetchone()
-        return found[0] if found else None
+        return entry["id"] if _exists(conn, table, entry["id"]) else None
     ref = entry.get("ref")
-    return refs.get(str(ref)) if ref else None
+    return service.ref_id(refs, ref) if ref else None
 
 
 def _cast(conn, plan: dict, refs: dict) -> list:
-    out = []
+    """Besetzung der Folge aus „figuren“ – im Plan stehen danach nur noch echte ids (für Prüfer, Archivar, Geschichten)."""
+    out, ids = [], []
     for entry in plan.get("figuren") or []:
-        cid = _resolve(entry, refs, "characters", conn)
-        if cid:
-            row = conn.execute("SELECT c.id, c.name, c.role, c.description, p.name AS volk FROM characters c "
-                               "LEFT JOIN peoples p ON p.id = c.people_id WHERE c.id = ?", (cid,)).fetchone()
-            if row:
-                out.append(dict(row))
+        fixed = entry if _resolve(entry, refs, "characters", conn) else _figure_entry(conn, entry, refs)
+        cid = _resolve(fixed, refs, "characters", conn)
+        if not cid or cid in ids:
+            continue
+        row = conn.execute("SELECT c.id, c.name, c.gender, c.role, c.description, p.name AS volk FROM characters c "
+                           "LEFT JOIN peoples p ON p.id = c.people_id WHERE c.id = ?", (cid,)).fetchone()
+        if row:
+            ids.append(cid)
+            out.append({k: v for k, v in dict(row).items() if v not in (None, "")})
+    plan["figuren"] = [{"id": cid} for cid in ids]
     return out
 
 
@@ -725,11 +1015,49 @@ AUTHOR_PROMPT = """Du bist der Autor einer fortlaufenden Hörbuchreihe. Schreibe
 
 FORMAT (verbindlich): Jeder Absatz beginnt mit dem Sprecher in eckigen Klammern.
 [Erzähler] für erzählende Absätze, [Name] für wörtliche Rede einer Figur (nur der gesprochene Satz, ohne „sagte sie“).
+Wörtliche Rede steht NIE in einem [Erzähler]-Absatz: Erzählabsatz beenden, Rede als eigener Absatz [Name], danach
+weiter mit [Erzähler]. So bekommt im Hörspiel jede Figur ihre eigene Stimme.
 Beispiel:
 [Erzähler] Über dem Markt von Kesh hing der Staub wie ein zweiter Himmel.
 [Tavi] Wir sind zu spät.
 [Erzähler] Sie faltete die Flügel enger an den Körper.
+FIGUREN: Handeln und sprechen dürfen die Figuren unter FIGUREN (Name wie dort). Weitere Figuren der Welt nur, wenn der
+Kapitelplan sie nennt – sonst weder auftreten lassen noch erwähnen.
 Keine Überschriften, keine Listen, keine Kommentare – nur der Kapiteltext."""
+
+
+def _plan_text(plan: dict, *keys: str) -> str:
+    """Erster gefüllte Textwert aus dem Plan – nie „None“ im Auftrag."""
+    for key in keys:
+        value = plan.get(key)
+        if isinstance(value, (str, int, float)) and str(value).strip() and str(value).strip().lower() not in ("none", "null"):
+            return str(value).strip()
+    return ""
+
+
+def _plan_public(plan: dict) -> dict:
+    """Plan für Prüfer und Archivar: ohne die schon ausgeführte Vorbereitung und interne Felder – sonst schreiben
+    Modelle die Vorbereitung als Archiv noch einmal ab (doppelte Stränge, Figuren mit erfundenen ids)."""
+    return {k: v for k, v in plan.items() if k != "vorbereitung" and not k.startswith("_")}
+
+
+def _speech_format(conn, run, plan: dict, text: str, label: str, phase: str) -> str:
+    """Wörtliche Rede, die ein Modell in einen Erzähler-Absatz geschrieben hat, per Code der Figur zuordnen –
+    sonst liest im Hörspiel der Erzähler die Figuren mit."""
+    fixed, given, unclear = attribute_speech(text, speaker_names(conn, plan, parse_segments(text)))
+    if not given and not unclear:
+        return text
+    rule = ("Wörtliche Rede gehört in einen eigenen Absatz [Name]. Steht sie im Erzähler-Absatz und nennt der Satz davor "
+            "oder danach die Figur mit einem Redeverb („sagt Sarn“, „Iva antwortet:“), ordnet der Code sie zu; ohne "
+            "eindeutige Figur liest sie der Erzähler.")
+    if given:
+        run.step(f"{label}: {given} wörtliche Rede(n) aus Erzähler-Absätzen der Figur zugeordnet"
+                 + (f", {unclear} ohne erkennbare Figur beim Erzähler" if unclear else ""), None, "warnung")
+    _ev(run, phase, "korrektur" if given else "pruefung",
+        f"{label}: Redeformat – {given} Rede(n) zugeordnet, {unclear} beim Erzähler", regel=rule,
+        ausgang="eingriff" if given else "info", call_id=getattr(run, "last_call_id", None),
+        ergebnis={"zugeordnet": given, "beim_erzaehler": unclear, "modell": run.model_used})
+    return normalize(fixed) if given else text
 
 
 def _opening_brief(plan: dict) -> str:
@@ -759,33 +1087,37 @@ def _write_chapter(conn, run, plan, cast, index, previous_text, low, high) -> st
             opening += ("\nDie letzte Folge endete so (nach dem Einstieg inhaltlich aufgreifen, Überlappung erwünscht): "
                         f"{history[-1]['end_handoff']}")
     if index == len(plan["kapitel"]) - 1:
+        rest = _plan_text(plan, "ende_abschluss")
         if _is_story(run):
             opening += ("\nDIES IST DAS LETZTE KAPITEL – ABSCHLUSS DER GESCHICHTE: Konflikt lösen oder bewusst beantworten"
-                        + (f" ({plan['ende_abschluss']})" if plan.get("ende_abschluss") else "")
+                        + (f" ({rest})" if rest else "")
                         + ", ruhiges Schlussbild. Keine Überleitung, kein Cliffhanger, nichts offen für eine Fortsetzung.")
         else:
             opening += ("\nDIES IST DAS LETZTE KAPITEL – ENDE: Runde den Bogen dieser Folge spürbar ab"
-                        + (f" ({plan['ende_abschluss']})" if plan.get("ende_abschluss") else "")
-                        + ", erst danach die Überleitung zur nächsten Folge.")
+                        + (f" ({rest})" if rest else "") + ", erst danach die Überleitung zur nächsten Folge.")
     outline = "\n".join(f"{i + 1}. [{k.get('teil') or '–'}] {k.get('titel', '')}: {k.get('inhalt', '')}"
                         for i, k in enumerate(plan["kapitel"]))
     when = "; ".join(f"{c['kalender']}: {c['text']}" for c in timeline.format_all(conn, float(plan["welt_start"]), True)
                      if c["text"]) or "keine Kalenderdaten – Zeit nur umschreiben, keine Zahlen nennen"
     memory = retrieval.search(conn, f"{plan.get('titel', '')} {chapter.get('titel', '')} {chapter.get('inhalt', '')}",
                               until=float(plan["welt_start"]), reveal=True, limit=6)
-    then = ("\nERINNERUNG (ältere passende Folgen und Fakten, bis zu diesem Zeitpunkt):\n"
+    then = ("\nERINNERUNG (ältere passende Folgen und Fakten, bis zu diesem Zeitpunkt"
+            + (" – nur Hintergrundwissen über die Welt: Figuren und Handlung daraus kommen in dieser Geschichte nicht "
+               "vor, außer sie stehen unter FIGUREN" if _is_story(run) else "") + "):\n"
             + "\n".join(f"- {m['titel']}: {m['auszug']}" for m in memory)) if memory else ""
     if plan.get("typ") in ("rueckblende", "vorausblick"):
         state = timeline.world_state(conn, float(plan["welt_start"]), reveal=True)
         then += ("\nWELTZUSTAND ZU BEGINN DIESER FOLGE (nur das galt damals; späteres Wissen darf nicht vorkommen):\n"
                 + json.dumps({k: state[k] for k in ("figuren", "ereignisse", "beziehungen", "technik")},
                              ensure_ascii=False))
+    ending = (_plan_text(plan, "ende_abschluss", "ende_uebergabe") if _is_story(run)
+              else _plan_text(plan, "ende_uebergabe")) or "(siehe Kapitelplan)"
     task = (f"{'GESCHICHTE' if _is_story(run) else 'FOLGE'}: {plan.get('titel', '')} (Typ: {plan.get('typ')}, "
             f"Weltzeit {plan.get('welt_start')}–{plan.get('welt_ende')})\n"
-            f"FIGUREN: {json.dumps(cast, ensure_ascii=False)}\n"
+            f"FIGUREN: {json.dumps(cast, ensure_ascii=False) if cast else '(keine festgelegt – nur Figuren aus dem Kapitelplan)'}\n"
             f"KAPITELPLAN:\n{outline}\n"
-            f"ANDEUTUNGEN (nur andeuten, nie auflösen): {plan.get('andeutungen', '')}\n"
-            f"{'SCHLUSSBILD' if _is_story(run) else 'ENDE DER FOLGE'}: {plan.get('ende_uebergabe', '')}\n{opening}\n"
+            f"ANDEUTUNGEN (nur andeuten, nie auflösen): {_plan_text(plan, 'andeutungen') or '–'}\n"
+            f"{'SCHLUSSBILD' if _is_story(run) else 'ENDE DER FOLGE'}: {ending}\n{opening}\n"
             f"ZEITANGABE FÜR DEN ERZÄHLER: {when}{then}\n\n"
             f"BISHERIGER TEXT (Ende):\n{previous_text[-3000:] if previous_text else '(Beginn der Folge)'}\n\n"
             f"SCHREIBE JETZT Kapitel {index + 1} von {len(plan['kapitel'])}: „{chapter.get('titel', '')}“ – "
@@ -815,6 +1147,7 @@ def _write_chapter(conn, run, plan, cast, index, previous_text, low, high) -> st
         rule = "Angenommen, wenn mindestens 35 % der Zielwörter und keine Verweigerung."
         if word_count(text) >= words * 0.35 and not refusal:
             run.step(f"{label}: {word_count(text):,} Wörter geschrieben".replace(",", "."), high, "ok")
+            text = _speech_format(conn, run, plan, text, label, "autor")
             _ev(run, "autor", "bewertung", f"Kapitel {index + 1}: {word_count(text):,} Wörter (Ziel {words:,})"
                 .replace(",", "."), regel=rule, ausgang="ok", call_id=getattr(run, "last_call_id", None),
                 eingaben={"kapitel": index + 1, "titel": chapter.get("titel", ""), "ziel_woerter": words},
@@ -902,6 +1235,11 @@ def _check(conn, run, plan, chapters) -> list:
                   "Geschichte nicht braucht, „niedrig“ mit „Neuling: zu viel“. Endet die Geschichte offen, mit Überleitung "
                   "oder Cliffhanger, melde „mittel“ mit „Ende:“."
                   + ("\nGEPLANTES ENTRÉE: " + "; ".join(str(x) for x in entree) if entree else ""))
+    wish = str(getattr(run, "wunsch", "") or "").strip()
+    if wish:
+        extra += (f"\n\nWUNSCH DES HÖRERS (verbindlich für diese {'Geschichte' if _is_story(run) else 'Folge'}):\n{wish}\n"
+                  "Verfehlt der Text den Wunsch deutlich (Handlung, Figuren, Ton), melde „mittel“, Beschreibung beginnt "
+                  "mit „Wunsch:“, Korrektur = was konkret fehlt oder anders sein muss.")
     extra += ("\n\nAUTOMATISCHE PRÜFUNG (Kanon-Daten):\n" + "\n".join(f"- {i['figur']} {i['text']}" for i in auto)
               if auto else "")
     if getattr(run, "genre_rules", ""):
@@ -927,7 +1265,7 @@ def _check(conn, run, plan, chapters) -> list:
     else:
         context = _context(conn)
     messages = [{"role": "system", "content": CHECK_PROMPT},
-                {"role": "user", "content": context + f"\n\nPLAN:\n{json.dumps(plan, ensure_ascii=False)}"
+                {"role": "user", "content": context + f"\n\nPLAN:\n{json.dumps(_plan_public(plan), ensure_ascii=False)}"
                  + extra + f"\n\nFOLGE:\n{text}"}]
 
     def validate(data):
@@ -944,7 +1282,8 @@ def _check(conn, run, plan, chapters) -> list:
 EDITOR_PROMPT = """Du bist der Lektor einer fortlaufenden Hörbuchreihe und sorgst für einen einheitlichen Stil über alle Folgen.
 {style}
 Überarbeite das Kapitel: Fluss, Klang beim Vorlesen, Stimmigkeit. Setze die genannten Korrekturen um.
-Inhalt und Länge im Wesentlichen erhalten. Format beibehalten: jeder Absatz beginnt mit [Sprecher].
+Inhalt und Länge im Wesentlichen erhalten. Format beibehalten: jeder Absatz beginnt mit [Sprecher]; wörtliche Rede steht
+als eigener Absatz [Name], nie in einem [Erzähler]-Absatz.
 Steht unter den Korrekturen „Einstieg:“, schreibe die ersten Absätze neu, sodass sie den Hörer abholen (Figur, Alter/Rolle,
 Gefühl, Lage, Ort) – der bisherige Anfang darf danach folgen oder gekürzt werden. Bei „Ende:“ runde das Kapitelende ab.
 Bei „Neuling:“ mache Figur, Begriff oder Ereignis beim ersten Auftreten knapp und organisch verständlich (kein Lexikon-Ton);
@@ -952,7 +1291,7 @@ bei „Neuling: zu viel“ kürze Welterklärungen, die die Geschichte nicht bra
 Antworte nur mit dem überarbeiteten Kapiteltext."""
 
 
-def _edit(run, chapter_text, issues, index, total, low, high, extra: str = "") -> str:
+def _edit(conn, run, plan, chapter_text, issues, index, total, low, high, extra: str = "") -> str:
     fixes = "\n".join(f"- {p.get('beschreibung', '')} → {p.get('korrektur', '')}" for p in issues) or "- keine"
     if extra:
         fixes = extra + "\n" + fixes
@@ -970,7 +1309,7 @@ def _edit(run, chapter_text, issues, index, total, low, high, extra: str = "") -
     if word_count(edited) < words * 0.7:
         run.step(f"{label}: Überarbeitung zu stark gekürzt – Autorfassung bleibt", None, "warnung")
         return chapter_text
-    return edited
+    return _speech_format(conn, run, plan, edited, label, "lektor")
 
 
 # ---------------------------------------------------------------- 4b. Nachbesserung (Schleife)
@@ -1086,7 +1425,8 @@ def _improve(conn, run, plan, chapters: list, issues: list, profile) -> list:
                 continue
             before_text = chapters[index]
             try:
-                after = _edit(run, before_text, mine + style, index, total, 92, 92, extra=STYLE_PASS if style else "")
+                after = _edit(conn, run, plan, before_text, mine + style, index, total, 92, 92,
+                              extra=STYLE_PASS if style else "")
             except EpisodeError as exc:
                 run.step(f"Nachbesserung Kapitel {index + 1} übersprungen: {exc}", None, "warnung")
                 continue
@@ -1130,8 +1470,21 @@ def _archive(conn, run, plan, text) -> dict:
         context = _context_cascade(conn, kontext.mentioned(conn, text), index=True)
     else:
         context = _context(conn)
+    known = []
+    thread = plan.get("_thread_id") or (plan.get("strang") or {}).get("id")
+    row = conn.execute("SELECT id, title FROM threads WHERE id = ?", (thread,)).fetchone() if isinstance(thread, int) else None
+    if row:
+        known.append(f"Strang dieser Folge: id {row[0]} „{row[1]}“")
+    for f in plan.get("figuren") or []:
+        cid = f.get("id") if isinstance(f, dict) else None
+        r = conn.execute("SELECT id, name FROM characters WHERE id = ?", (cid,)).fetchone() if isinstance(cid, int) else None
+        if r:
+            known.append(f"Figur id {r[0]} „{r[1]}“")
+    known_text = ("\n\nGIBT ES SCHON (nicht neu anlegen – fehlende Angaben per \"ergaenzen\" mit dieser id):\n- "
+                  + "\n- ".join(known)) if known else ""
     messages = [{"role": "system", "content": ARCHIVE_PROMPT + llm._schema_description()},
-                {"role": "user", "content": context + f"\n\nPLAN:\n{json.dumps(plan, ensure_ascii=False)}\n\nFOLGE:\n{text}"}]
+                {"role": "user", "content": context + f"\n\nPLAN:\n{json.dumps(_plan_public(plan), ensure_ascii=False)}"
+                 + known_text + f"\n\nFOLGE:\n{text}"}]
 
     def validate(data):
         if not isinstance(data, dict) or not data.get("folgen_zusammenfassung"):
@@ -1168,6 +1521,7 @@ def produce(conn: sqlite3.Connection, wish: str = "", thread_id: int | None = No
     run = runs.Run(conn, "Folge", (wish.strip()[:80] or ("eigenständige Geschichte" if form == "geschichte"
                                                           else "nächste Folge")), "planer", auftrag, job_id=job_id)
     run.form = form
+    run.wunsch = wish.strip()
     run.model_used = None
     run.models = {}
     run.qa = []
@@ -1260,6 +1614,7 @@ def produce(conn: sqlite3.Connection, wish: str = "", thread_id: int | None = No
                           "kapitel": [k.get("titel") for k in plan["kapitel"] if isinstance(k, dict)],
                           "weltzeit": [plan.get("welt_start"), plan.get("welt_ende")],
                           "ende": plan.get("ende_uebergabe"), "entree": plan.get("entree"), "versuch": attempt})
+            settle_figures(conn, run, plan)
             try:
                 refs, thread = _apply_preparation(conn, run, plan)
                 break
@@ -1294,8 +1649,14 @@ def produce(conn: sqlite3.Connection, wish: str = "", thread_id: int | None = No
                 pass
         plan["_thread_id"] = thread
         cast = _cast(conn, plan, refs)
-        run.step(f"Strang #{thread}, {len(cast)} Figuren besetzt", 15)
-        _ev(run, "vorbereitung", "weiterleitung", f"Strang #{thread}, {len(cast)} Figuren besetzt", ausgang="ok",
+        names = ", ".join(str(c.get("name")) for c in cast)
+        run.step(f"Strang #{thread}, {len(cast)} Figuren besetzt" + (f": {names}" if cast else
+                 " – keine Figur ließ sich zuordnen, der Autor schreibt nur nach dem Kapitelplan"), 15,
+                 "ok" if cast else "warnung")
+        _ev(run, "vorbereitung", "weiterleitung", f"Strang #{thread}, {len(cast)} Figuren besetzt",
+            ausgang="ok" if cast else "warnung",
+            regel="Die Figuren aus „figuren“ des Plans (bestehende per id, neue per ref aus der Vorbereitung) bilden die "
+                  "Besetzung – nur sie handeln und sprechen.",
             ergebnis={"strang": thread, "figuren": [c.get("name") for c in cast if isinstance(c, dict)]})
 
         total = len(plan["kapitel"])
@@ -1322,7 +1683,7 @@ def produce(conn: sqlite3.Connection, wish: str = "", thread_id: int | None = No
             mine = [p for p in issues if isinstance(p, dict) and str(p.get("kapitel")) == str(index + 1)]
             low = int(82 + span * index)
             try:
-                chapters[index] = _edit(run, chapters[index], mine, index, total, low, int(low + span))
+                chapters[index] = _edit(conn, run, plan, chapters[index], mine, index, total, low, int(low + span))
                 _log_edit(run, index, drafts[index], chapters[index], mine)
             except EpisodeError as exc:
                 run.step(f"Lektor Kapitel {index + 1} übersprungen: {exc}", None, "warnung")

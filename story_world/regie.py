@@ -160,8 +160,11 @@ def bereinigen(text: str | None, original: str, tags: list, max_tags: int, stile
 
 
 def umformuliert(entry_text: str | None, original: str, stile=None) -> bool:
-    """Weicht die Sprechfassung im Wortlaut vom Folgentext ab (von Hand umformuliert)?"""
-    return bool(entry_text) and _bare(entry_text, stile) != _bare(original, stile)
+    """Weicht die Sprechfassung im Wortlaut vom Folgentext ab (von Hand umformuliert)? Sprecher-Tags und
+    Anführungszeichen zählen nicht – eine Rede als eigene Sprechblase ist kein anderer Wortlaut."""
+    def plain(text):
+        return re.sub(r"[„“”\"»«‚‘]", "", _SPEAKER.sub("", _bare(text, stile)))
+    return bool(entry_text) and plain(entry_text) != plain(original)
 
 
 def teile(text: str, start: str | None, stile=None) -> list:
@@ -190,6 +193,7 @@ def teile(text: str, start: str | None, stile=None) -> list:
 
 
 _SPEAKER = re.compile(r"\[([A-ZÄÖÜ][^\[\]\n]{0,39})\]")  # [Lena], [Erzähler] – Stilwechsel sind klein geschrieben
+_VORLAUF = re.compile(r"^(?:\s*(?:<[^<>\n]{1,40}>|\[[a-z][a-z-]{1,24}\]))*\s*")  # Geräusche/Stilwechsel vor der Rede
 
 
 def sprecher_im_text(text: str | None) -> list:
@@ -214,8 +218,11 @@ def sprecher_teile(text: str, sprecher: str) -> list:
         part = part.strip()
         if not part:
             continue
-        if name != sprecher and not episodes._is_narrator(name) and part[:1] in episodes.QUOTE_CLOSE:
-            pieces = [(s["sprecher"], s["text"]) for s in episodes._split_dialog(name, part)]
+        lead = _VORLAUF.match(part).end()  # „[Sarn] <breath> [calm] „Du …“ Iva nickte“: Vorlauf gehört zur Rede
+        if name != sprecher and not episodes._is_narrator(name) and part[lead:lead + 1] in episodes.QUOTE_CLOSE:
+            pieces = [(s["sprecher"], s["text"]) for s in episodes._split_dialog(name, part[lead:])]
+            if part[:lead].strip() and pieces:
+                pieces[0] = (pieces[0][0], f"{part[:lead].strip()} {pieces[0][1]}")
         else:
             pieces = [(name, part)]
         for who, piece in pieces:
@@ -534,6 +541,18 @@ def erzeugen(conn: sqlite3.Connection, episode_id: int, stufe: str = STANDARD_ST
             breaths += sum(spoken.count(t) - base.count(t) for t in ("<breath>", "<heavy breath>"))
             entry["text"] = spoken if entry["text"] or spoken != base else None
         run.step(f"Atmen: {breaths} Atmer eingesetzt", 95)
+        names, voices = episodes.episode_speakers(conn, episode_id), 0
+        for index, entry in enumerate(out):  # Rede im Erzähler-Absatz → eigene Sprechblase der Figur (Code)
+            seg = segments[index]
+            if seg["typ"] != "narrator":
+                continue
+            prefix = f"[{seg['sprecher']}] "
+            spoken, given, _ = episodes.attribute_speech(prefix + (entry["text"] or seg["text"]).strip(), names)
+            if given:
+                entry["text"] = spoken[len(prefix):]
+                voices += given
+        if voices:
+            run.step(f"Sprecher: {voices} wörtliche Rede(n) aus Erzähler-Absätzen als Sprechblase der Figur", 97, "ok")
         data = {"version": VERSION, "hash": text_hash(segments), "stufe": stufe, "bearbeitet": False,
                 "modell": ", ".join(sorted(used)), "erstellt": time.strftime("%Y-%m-%d %H:%M"),
                 "fehler": len(errors), "segmente": out}

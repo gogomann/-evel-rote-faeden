@@ -879,12 +879,33 @@ def validate_payload(payload: dict) -> list:
     return errors
 
 
+def _key(value: Any) -> str:
+    """Vergleichsschlüssel für Verweise und Namen: ohne @, Groß-/Kleinschreibung und doppelte Leerzeichen."""
+    return " ".join(str(value or "").strip().lstrip("@").split()).casefold()
+
+
+def ref_name(refs: dict, ref: Any) -> str | None:
+    """Schlüssel in refs, der ref meint – tolerant gegenüber „@“, Groß-/Kleinschreibung und Leerzeichen."""
+    if ref is None or not isinstance(refs, dict):
+        return None
+    if str(ref) in refs:
+        return str(ref)
+    wanted = _key(ref)
+    return next((key for key in refs if _key(key) == wanted), None)
+
+
+def ref_id(refs: dict, ref: Any) -> int | None:
+    """id eines per ref angelegten Datensatzes (siehe ref_name)."""
+    key = ref_name(refs, ref)
+    return refs[key] if key is not None else None
+
+
 def _resolve(value: Any, created: dict) -> Any:
     if isinstance(value, str) and value.startswith("@"):
-        key = value[1:]
-        if key not in created:
+        found = ref_id(created, value)
+        if found is None:
             raise ValidationError(f"Verweis {value} nicht verfügbar (Ziel fehlt oder ist fehlgeschlagen).")
-        return created[key]
+        return found
     return value
 
 
@@ -985,29 +1006,119 @@ def apply_proposal(conn: sqlite3.Connection, proposal_id: int) -> dict:
 
 def check_operations(conn: sqlite3.Connection, operations: list) -> dict:
     """Probelauf: führt die Operationen aus und nimmt alles wieder zurück. Liefert denselben Bericht wie
-    apply_proposal plus „fehler_refs“ (ref → Grund) – so sieht der Planer vor dem Speichern, was scheitern würde."""
+    apply_proposal plus „fehler_refs“ (ref → Grund) – so sieht der Planer vor dem Speichern, was scheitern würde.
+    Die Operationen selbst bleiben unverändert: Die Selbstheilung läuft auf einer Kopie und bei der Übernahme erneut."""
     errors = validate_payload({"operationen": operations})
     if errors:
         return {"angelegt": 0, "ergaenzt": 0, "uebersprungen": 0, "fehlgeschlagen": len(operations),
-                "hinweise": errors, "refs": {}, "fehler_refs": {}}
+                "hinweise": errors, "refs": {}, "fehler_refs": {}, "ersetzt": {}}
     conn.execute("SAVEPOINT probelauf")
     try:
-        return _apply_operations(conn, operations)
+        return _apply_operations(conn, json.loads(json.dumps(operations)))
     finally:
         conn.execute("ROLLBACK TO probelauf")
         conn.execute("RELEASE probelauf")
 
 
+# Benannte Dinge, die es nur einmal geben soll: „anlegen“ mit vorhandenem Namen ergänzt den vorhandenen Datensatz.
+# Stränge und Ereignisse nicht – gleiche Titel können dort Absicht sein.
+EINMALIG = ("characters", "locations", "peoples", "organizations", "technologies", "genres", "calendars", "languages")
+BENANNT = EINMALIG + ("threads", "events", "jobs", "snippets")  # Titel ist ein Name (nicht Art, Inhalt, Notiz)
+
+
+def _op_title(table: str, felder: dict) -> str:
+    """Name, unter dem der Datensatz einer Operation bekannt ist (Figuren: Name oder Vor- und Nachname)."""
+    if table == "characters":
+        return str(felder.get("name") or compose_name(felder.get("first_name"), felder.get("last_name")) or "").strip()
+    value = felder.get(ENTITIES[table]["title"])
+    return str(value).strip() if isinstance(value, (str, int, float)) and not _empty(value) else ""
+
+
+def _row_titles(table: str, row) -> set:
+    names = {_key(row[ENTITIES[table]["title"]])}
+    if table == "characters":
+        names |= {_key(compose_name(row["first_name"], row["last_name"]))}
+    return {n for n in names if n}
+
+
+def _same_thing(table: str, title: str, row) -> bool:
+    """Meint die Operation diesen Datensatz? Ja, wenn er noch keinen Namen hat, ein Name den anderen enthält
+    („Mara“ ↔ „Mara Kess“) oder – bei Figuren – der Vorname gleich ist."""
+    names, wanted = _row_titles(table, row), _key(title)
+    if not names or any(wanted == n or wanted in n or n in wanted for n in names):
+        return True
+    return table == "characters" and any(n.split()[0] == wanted.split()[0] for n in names)
+
+
+def find_by_title(conn: sqlite3.Connection, table: str, title: str, felder: dict | None = None) -> int | None:
+    """Vorhandener Datensatz mit genau diesem Namen. Orte mit anderem übergeordnetem Ort sind andere Orte
+    (der „Hafen“ auf zwei Planeten)."""
+    wanted = _key(title)
+    parent = (felder or {}).get("parent_id") if table == "locations" else None
+    for row in conn.execute(f"SELECT * FROM {table} ORDER BY id"):
+        if wanted in _row_titles(table, row):
+            if parent not in (None, "") and parent != row["parent_id"]:
+                continue
+            return row["id"]
+    return None
+
+
+def _heal_operation(conn: sqlite3.Connection, op: dict, label: str, report: dict) -> None:
+    """Typische Planungsfehler schwächerer Modelle beheben, bevor die Operation läuft (ändert op):
+    - „ergaenzen“ mit erfundener id (gibt es nicht oder ist ein anderer Datensatz) → neuen Datensatz anlegen bzw. den
+      gleichnamigen vorhandenen ergänzen; die alte id wird in report["ersetzt"] vermerkt („tabelle:id“ → id oder @ref),
+    - „anlegen“ eines benannten Dings, das es schon gibt → Lücken des vorhandenen ergänzen statt doppelt anlegen,
+    - ohne ref → ref = Name, damit spätere Operationen und der Plan per „@Name“ darauf verweisen können."""
+    table, felder = op["tabelle"], op.get("felder") or {}
+    title = _op_title(table, felder)
+    if op["aktion"] == "ergaenzen" and isinstance(op.get("id"), int) and title:
+        row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (op["id"],)).fetchone()
+        if row is not None and (table not in BENANNT or _same_thing(table, title, row)):
+            op.setdefault("ref", title)  # „@Iva“ in späteren Operationen meint diesen Datensatz
+            return
+        old = op.pop("id")
+        existing = find_by_title(conn, table, title, felder)
+        why = "gibt es nicht" if row is None else f"ist „{_title(table, dict(row))}“"
+        if existing:
+            op["id"] = existing
+            op.setdefault("ref", title)
+            report["ersetzt"][f"{table}:{old}"] = existing
+            report["hinweise"].append(f"{label}: #{old} {why} – „{title}“ (#{existing}) ergänzt.")
+        else:
+            op["aktion"] = "anlegen"
+            op["ref"] = str(op.get("ref") or title)
+            report["ersetzt"][f"{table}:{old}"] = "@" + op["ref"]
+            report["hinweise"].append(f"{label}: #{old} {why} – „{title}“ neu angelegt.")
+        return
+    if op["aktion"] == "anlegen" and title:
+        op.setdefault("ref", title)
+        existing = find_by_title(conn, table, title, felder) if table in EINMALIG else None
+        if existing:
+            op["aktion"], op["id"] = "ergaenzen", existing
+            report["hinweise"].append(f"{label}: „{title}“ gibt es schon (#{existing}) – Lücken ergänzt statt doppelt angelegt.")
+
+
+def _resolve_field(table: str, column: str, value: Any, created: dict, replaced: dict) -> Any:
+    """@ref auflösen; numerische Verweise auf eine ersetzte (erfundene) id auf den echten Datensatz umbiegen."""
+    spec = _field_map(table).get(column)
+    if spec and str(spec[2]).startswith("ref:") and isinstance(value, int):
+        target = replaced.get(f"{spec[2].split(':', 1)[1]}:{value}")
+        if target is not None:
+            value = target
+    return _resolve(value, created)
+
+
 def _apply_operations(conn: sqlite3.Connection, operations: list) -> dict:
     created: dict = {}
     report = {"angelegt": 0, "ergaenzt": 0, "uebersprungen": 0, "fehlgeschlagen": 0, "hinweise": [], "refs": created,
-              "fehler_refs": {}}
+              "fehler_refs": {}, "ersetzt": {}}
     for number, op in enumerate(operations, 1):
         table = op["tabelle"]
         label = f"{ENTITIES[table]['singular']} (Operation {number})"
         conn.execute("SAVEPOINT op")
         try:
-            data = {k: _resolve(v, created) for k, v in op["felder"].items()}
+            _heal_operation(conn, op, label, report)
+            data = {k: _resolve_field(table, k, v, created, report["ersetzt"]) for k, v in op["felder"].items()}
             if op["aktion"] == "anlegen":
                 new_id = create_row(conn, table, data, actor="ki", visibility=_op_visibility(op))
                 if op.get("ref"):
@@ -1015,6 +1126,8 @@ def _apply_operations(conn: sqlite3.Connection, operations: list) -> dict:
                 report["angelegt"] += 1
             else:
                 result = update_row(conn, table, op["id"], data, actor="ki", reveal=True, only_empty=True)
+                if op.get("ref"):
+                    created[str(op["ref"])] = op["id"]
                 if result["changed"]:
                     report["ergaenzt"] += 1
                 if result["skipped"]:
