@@ -63,21 +63,7 @@ CREATE TABLE IF NOT EXISTS event_participants (
     character_id INTEGER NOT NULL REFERENCES characters(id),
     PRIMARY KEY (event_id, character_id)
 );
--- Half-open intervals permit a character to leave one place exactly when arriving at another.
-CREATE TABLE IF NOT EXISTS character_presence (
-    id INTEGER PRIMARY KEY,
-    character_id INTEGER NOT NULL REFERENCES characters(id),
-    location_id INTEGER NOT NULL REFERENCES locations(id),
-    world_start REAL NOT NULL,
-    world_end REAL CHECK (world_end IS NULL OR world_end > world_start)
-);
-CREATE TABLE IF NOT EXISTS character_status_history (
-    id INTEGER PRIMARY KEY,
-    character_id INTEGER NOT NULL REFERENCES characters(id),
-    world_time REAL NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('lebt', 'tot', 'unbekannt')),
-    UNIQUE (character_id, world_time)
-);
+-- Aufenthalt und Status-Verlauf von Figuren stehen seit Version 23 in zeitstaende (siehe unten und zeit.py).
 CREATE TABLE IF NOT EXISTS knowledge (
     id INTEGER PRIMARY KEY,
     character_id INTEGER NOT NULL REFERENCES characters(id),
@@ -115,7 +101,21 @@ CREATE TABLE IF NOT EXISTS world_rules (
     rule TEXT NOT NULL,
     category TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_presence_character_time ON character_presence(character_id, world_start, world_end);
-CREATE INDEX IF NOT EXISTS idx_status_character_time ON character_status_history(character_id, world_time);
 CREATE INDEX IF NOT EXISTS idx_knowledge_character_time ON knowledge(character_id, since_world_time);
 CREATE INDEX IF NOT EXISTS idx_ripples_thread_time ON ripples(target_thread_id, done, earliest_world_time);
+-- Zeitachse (Version 23): ab Weltzeit X gilt Feld = Wert; Lebensspanne über feld '_existiert'
+CREATE TABLE IF NOT EXISTS zeitstaende (
+    id INTEGER PRIMARY KEY,
+    tabelle TEXT NOT NULL,
+    eintrag_id INTEGER NOT NULL,
+    ab REAL NOT NULL,
+    feld TEXT NOT NULL,
+    wert TEXT,
+    anlass TEXT,
+    event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+    visibility TEXT NOT NULL DEFAULT 'offen' CHECK (visibility IN ('offen', 'backstage')),
+    created_by TEXT NOT NULL DEFAULT 'nutzer' CHECK (created_by IN ('nutzer', 'ki', 'system')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (tabelle, eintrag_id, feld, ab)
+);
+CREATE INDEX IF NOT EXISTS idx_zeitstaende_eintrag ON zeitstaende(tabelle, eintrag_id, ab);

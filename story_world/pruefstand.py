@@ -123,11 +123,13 @@ def build_world(path: Path, ballast: str | None = None, kontext_modus: str = "vo
                                           "description": "Starb zu Weltzeit 50 beim Absturz der Fähre Kestrel."})
         ids["juno"] = add("characters", {"name": "Juno Abe", "role": "Händlerin", "people_id": ids["volk"],
                                          "location_id": ids["ahuna"]})
-        conn.executemany("INSERT INTO character_status_history (character_id, world_time, status) VALUES (?, ?, ?)",
-                         [(ids["ilka"], 0, "lebt"), (ids["juno"], 0, "lebt"), (ids["doran"], 0, "lebt"),
-                          (ids["doran"], 50, "tot")])
-        conn.executemany("INSERT INTO character_presence (character_id, location_id, world_start, world_end) "
-                         "VALUES (?, ?, ?, ?)", [(ids["ilka"], ids["hafen"], 100, 130), (ids["juno"], ids["ahuna"], 100, 130)])
+        from . import zeit  # Zeitachse: Zustand und Aufenthalt als Zeitstände
+        for who in ("ilka", "juno", "doran"):
+            zeit.setzen(conn, "characters", ids[who], 0, {"status": "lebt"}, actor="system")
+        zeit.setzen(conn, "characters", ids["doran"], 50, {"status": "tot"}, actor="system")
+        for who, place in (("ilka", "hafen"), ("juno", "ahuna")):
+            zeit.setzen(conn, "characters", ids[who], 100, {"location_id": ids[place]}, actor="system")
+            zeit.setzen(conn, "characters", ids[who], 130, {"location_id": None}, actor="system")
         add("events", {"title": "Absturz der Fähre Kestrel", "world_time": 50, "important": 1,
                        "location_id": ids["varra"], "outcome": "Doran Vex stirbt."})
         ids["raetsel"] = add("mysteries", {"description": "Wer sendet das Signal aus dem Gürtel?", "status": "offen",

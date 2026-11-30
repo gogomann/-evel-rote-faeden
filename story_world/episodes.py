@@ -272,13 +272,16 @@ def _context_cascade(conn: sqlite3.Connection, ids: dict, until: float | None = 
     return "\n\n".join(parts)
 
 
-def _context(conn: sqlite3.Connection) -> str:
-    canon = json.dumps(service.canon_snapshot(conn), ensure_ascii=False, separators=(",", ":"))
+def _context(conn: sqlite3.Connection, until: float | None = None) -> str:
+    """Voller Kanon. until=None: Grundstand + Verlauf (Planer, Archivar). until=T: Stand zur Weltzeit T (Autor, Prüfer)."""
+    canon = json.dumps(service.canon_snapshot(conn, at=until), ensure_ascii=False, separators=(",", ":"))
     history = json.dumps(_episode_history(conn), ensure_ascii=False, separators=(",", ":"))
     snippets = [dict(r) for r in conn.execute("SELECT id, title, content, kind, thread_id FROM snippets WHERE status = 'offen'")]
     return (f"{vorlage.world_header(conn)}\n\n"
             f"PROJEKTDOKUMENTE:\n{llm._read_context_docs(conn)}\n\n"
-            f"KANON (JSON, inkl. backstage – Geheimnisse nicht ausplaudern):\n{canon}\n\n"
+            f"KANON (JSON, inkl. backstage – Geheimnisse nicht ausplaudern"
+            + (f"; Stand zur Weltzeit {until:g}: so ist die Welt in dieser Szene, „frueher“ = frühere Werte" if until is not None
+               else "; Felder = Grundstand, „verlauf“ = ab welcher Weltzeit was anders gilt") + f"):\n{canon}\n\n"
             f"LETZTE FOLGEN (älteste zuerst):\n{history}\n\n"
             f"OFFENE EINSCHÜBE (Sammelsurium, frei verwendbar):\n{json.dumps(snippets, ensure_ascii=False)}")
 
@@ -638,6 +641,8 @@ FORMAT jeder Operation in "vorbereitung" (Schlüssel exakt so, deutsch):
   {{"aktion": "anlegen", "tabelle": "<tabelle>", "ref": "<kurzname>", "sichtbarkeit": "offen|backstage",
     "felder": {{"<spalte>": "<wert>"}}}}
   {{"aktion": "ergaenzen", "tabelle": "<tabelle>", "id": <bestehende id>, "felder": {{"<leere spalte>": "<wert>"}}}}
+  {{"aktion": "zeitstand", "tabelle": "<tabelle>", "id": <id oder "@kurzname">, "ab": <Weltzeit>,
+    "felder": {{"<spalte>": "<neuer wert>"}}, "anlass": "warum"}}  – Veränderung über die Zeit, z. B. Figur wird verwandelt
 Beispiel neuer Strang: {{"aktion": "anlegen", "tabelle": "threads", "ref": "neuer_strang",
   "felder": {{"title": "...", "level": "mikro", "world_time_cursor": <Zahl>}}}} – dazu "strang": {{"ref": "neuer_strang"}}.
 Verweise in "felder" auf hier angelegte Datensätze per "@kurzname" (vorher anlegen), auf bestehende per numerischer id.
@@ -1069,6 +1074,38 @@ Kapitelplan sie nennt – sonst weder auftreten lassen noch erwähnen.
 Keine Überschriften, keine Listen, keine Kommentare – nur der Kapiteltext."""
 
 
+def _changes_during(conn: sqlite3.Connection, plan: dict) -> str:
+    """Zeitstände, die WÄHREND der Folge greifen (welt_start < ab ≤ welt_ende) – der Autor kennt sonst nur den Stand
+    zu Beginn. Leer, wenn nichts passiert."""
+    from . import zeit
+    try:
+        start, end = float(plan.get("welt_start")), float(plan.get("welt_ende"))
+    except (TypeError, ValueError):
+        return ""
+    rows = conn.execute("SELECT * FROM zeitstaende WHERE ab > ? AND ab <= ? ORDER BY ab, id", (start, end)).fetchall()
+    if not rows:
+        return ""
+    refs = service._ref_names(conn, True)
+    lines = []
+    for r in rows:
+        table = r["tabelle"]
+        if table not in service.ENTITIES:
+            continue
+        name = refs.get(table, {}).get(r["eintrag_id"], f"#{r['eintrag_id']}")
+        value = zeit._load_value(r["wert"])
+        if r["feld"] == zeit.EXISTENZ:
+            what = "beginnt" if value else "endet"
+        else:
+            spec = service._field_map(table).get(r["feld"])
+            label = spec[1] if spec else r["feld"]
+            if spec and spec[2].startswith("ref:") and value is not None:
+                value = refs.get(spec[2][4:], {}).get(value, f"#{value}")
+            what = f"{label} wird „{value if value is not None else '—'}“"
+        lines.append(f"- ab Weltzeit {r['ab']:g}: {service.ENTITIES[table]['singular']} {name}: {what}"
+                     + (f" ({r['anlass']})" if r["anlass"] else ""))
+    return "\nVERÄNDERUNGEN WÄHREND DIESER FOLGE (erst ab dem genannten Zeitpunkt gültig):\n" + "\n".join(lines)
+
+
 def _plan_text(plan: dict, *keys: str) -> str:
     """Erster gefüllte Textwert aus dem Plan – nie „None“ im Auftrag."""
     for key in keys:
@@ -1161,7 +1198,7 @@ def _write_chapter(conn, run, plan, cast, index, previous_text, low, high) -> st
             f"KAPITELPLAN:\n{outline}\n"
             f"ANDEUTUNGEN (nur andeuten, nie auflösen): {_plan_text(plan, 'andeutungen') or '–'}\n"
             f"{'SCHLUSSBILD' if _is_story(run) else 'ENDE DER FOLGE'}: {ending}\n{opening}\n"
-            f"ZEITANGABE FÜR DEN ERZÄHLER: {when}{then}\n\n"
+            f"ZEITANGABE FÜR DEN ERZÄHLER: {when}{then}{_changes_during(conn, plan)}\n\n"
             f"BISHERIGER TEXT (Ende):\n{previous_text[-3000:] if previous_text else '(Beginn der Folge)'}\n\n"
             f"SCHREIBE JETZT Kapitel {index + 1} von {len(plan['kapitel'])}: „{chapter.get('titel', '')}“ – "
             f"{chapter.get('inhalt', '')}\nUmfang: etwa {words} Wörter.")
@@ -1173,7 +1210,7 @@ def _write_chapter(conn, run, plan, cast, index, previous_text, low, high) -> st
             ids.setdefault("threads", []).append(thread)
         context = _context_cascade(conn, ids, until=float(plan["welt_start"]))
     else:
-        context = _context(conn)
+        context = _context(conn, float(plan["welt_start"]))
     messages = [{"role": "system", "content": AUTHOR_PROMPT.format(style=_style(run))},
                 {"role": "user", "content": context + "\n\n" + task}]
     label = f"Autor, Kapitel {index + 1}/{len(plan['kapitel'])}"
@@ -1306,7 +1343,7 @@ def _check(conn, run, plan, chapters) -> list:
                                 {"characters": [f.get("id") for f in plan.get("figuren") or [] if isinstance(f, dict)]})
         context = _context_cascade(conn, ids, until=float(plan.get("welt_ende") or plan.get("welt_start") or 0))
     else:
-        context = _context(conn)
+        context = _context(conn, float(plan.get("welt_ende") or plan.get("welt_start") or 0))
     messages = [{"role": "system", "content": CHECK_PROMPT},
                 {"role": "user", "content": context + f"\n\nPLAN:\n{json.dumps(_plan_public(plan), ensure_ascii=False)}"
                  + extra + f"\n\nFOLGE:\n{text}"}]
@@ -1496,7 +1533,10 @@ ARCHIVE_PROMPT = llm.SYSTEM_PROMPT.replace(
 
 Zusätzliche Aufgabe als ARCHIVAR: Lies die fertige Folge und trage nach, was nun Kanon ist – neue Figuren, Orte, Ereignisse
 (mit Weltzeit), Wissen (mit Quelle), Beziehungen, Jobs, neue Rätsel oder Codes, verwendete Technik. Nur was in der Folge
-tatsächlich passiert oder gesagt wurde. Füge dem JSON zusätzlich hinzu:
+tatsächlich passiert oder gesagt wurde. Verändert sich in der Folge etwas an Bestehendem (Figur wird verwandelt, verletzt
+oder stirbt, zieht um, bekommt einen neuen Namen oder Job; ein Ort wird zerstört oder umgebaut; eine Beziehung beginnt
+oder zerbricht), trage es als "zeitstand" ein – "ab" ist die Weltzeit der Szene (zwischen welt_start und welt_ende des
+Plans). Füge dem JSON zusätzlich hinzu:
   "folgen_zusammenfassung": "3–5 Sätze, was in der Folge passiert (für spätere Folgen)",
   "ende_uebergabe": "Wie die Folge endet – Anknüpfungspunkt für die nächste",
   "einschuebe_verwendet": [ids der tatsächlich verwendeten Einschübe],
@@ -2320,6 +2360,11 @@ def _public_metrics(raw, reveal: bool):
     if not reveal and m.get("warnungen"):
         m["warn_anzahl"] = len(m["warnungen"])
         m.pop("warnungen")
+    take = m.get("uebernahme")  # aus einer Parallelwelt übernommen (parallelwelt.py): Widersprüche nur mit Backstage
+    if not reveal and isinstance(take, dict) and isinstance(take.get("widersprueche"), list):
+        take["widersprueche_anzahl"] = len(take["widersprueche"])
+        take.pop("widersprueche")
+        take.pop("fazit", None)
     return m
 
 

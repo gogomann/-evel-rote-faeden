@@ -59,34 +59,34 @@ def format_all(conn: sqlite3.Connection, world_time: float, reveal: bool = False
 
 # ---------------------------------------------------------------- Weltzustand zu einem Zeitpunkt
 
+def _at(conn: sqlite3.Connection, table: str, t: float, reveal: bool) -> list:
+    """Datensätze, wie sie zur Weltzeit t waren (Zeitachse), aufbereitet wie in der Oberfläche (__title, Verweise)."""
+    from . import zeit
+    refs = service._ref_names(conn, reveal)
+    return [service._project(table, {k: v for k, v in r.items() if k != "__zeit"}, reveal, refs)
+            for r in zeit.rows_at(conn, table, t, reveal) if reveal or r["visibility"] == "offen"]
+
+
 def world_state(conn: sqlite3.Connection, world_time: float, reveal: bool = False) -> dict:
     """Nur was zum Zeitpunkt galt: Vergangenheit ist kanon-gesperrt, Zukunft bleibt verborgen."""
     t = float(world_time)
-    chars = service.list_rows(conn, "characters", reveal)["rows"]
+    chars = _at(conn, "characters", t, reveal)
     visible = {c["id"] for c in chars}
-    locations = {r["id"]: r["name"] for r in service.list_rows(conn, "locations", reveal)["rows"]}
+    locations = {r["id"]: r["name"] for r in _at(conn, "locations", t, reveal)}
+    jobs = _at(conn, "jobs", t, reveal)
     figures = []
     for c in chars:
-        status = conn.execute("SELECT status FROM character_status_history WHERE character_id = ? AND world_time <= ? "
-                              "ORDER BY world_time DESC LIMIT 1", (c["id"], t)).fetchone()
-        presence = conn.execute(
-            "SELECT location_id FROM character_presence WHERE character_id = ? AND world_start <= ? "
-            "AND (world_end IS NULL OR world_end > ?) ORDER BY world_start DESC LIMIT 1", (c["id"], t, t)).fetchone()
-        place = presence[0] if presence else c.get("location_id")
-        jobs = [j["__title"] for j in service.list_rows(conn, "jobs", reveal)["rows"]
-                if j["character_id"] == c["id"] and (j.get("from_world_time") is None or j["from_world_time"] <= t)
-                and (j.get("to_world_time") is None or j["to_world_time"] > t)]
         knows = conn.execute("SELECT COUNT(*) FROM knowledge WHERE character_id = ? AND since_world_time <= ?"
                              + ("" if reveal else " AND visibility = 'offen'"), (c["id"], t)).fetchone()[0]
-        figures.append({"id": c["id"], "name": c["name"], "status": status[0] if status else "unbekannt",
-                        "ort": locations.get(place, "unbekannt") if place else "unbekannt", "jobs": jobs, "wissen": knows})
+        place = c.get("location_id")
+        figures.append({"id": c["id"], "name": c["name"], "status": c.get("status") or "unbekannt",
+                        "ort": locations.get(place, "unbekannt") if place else "unbekannt",
+                        "jobs": [j["__title"] for j in jobs if j["character_id"] == c["id"]], "wissen": knows})
     events = [e for e in service.list_rows(conn, "events", reveal)["rows"] if e.get("world_time") is not None
               and e["world_time"] <= t]
-    relations = [r["__title"] for r in service.list_rows(conn, "character_relations", reveal)["rows"]
-                 if (r.get("since_world_time") is None or r["since_world_time"] <= t)
-                 and r["character_id"] in visible and r["other_id"] in visible]
-    techs = [x["name"] for x in service.list_rows(conn, "technologies", reveal)["rows"]
-             if x.get("first_world_time") is None or x["first_world_time"] <= t]
+    relations = [r["__title"] for r in _at(conn, "character_relations", t, reveal)
+                 if r["character_id"] in visible and r["other_id"] in visible]
+    techs = [x["name"] for x in _at(conn, "technologies", t, reveal)]
     episodes = conn.execute("SELECT release_nr, title FROM episodes WHERE status = 'fertig' AND world_start <= ? "
                             "ORDER BY world_start", (t,)).fetchall()
     return {
@@ -223,33 +223,35 @@ def check(conn: sqlite3.Connection, reveal: bool = False) -> dict:
             return
         issues.append({"art": kind, "schwere": severity, "figur": names.get(char_id, f"#{char_id}"), "text": text})
 
-    # 1. Figur an zwei Orten gleichzeitig
-    from .database import presence_conflicts
-    for c in presence_conflicts(conn):
-        add(c["character_id"], "Ort", "hoch", "ist zur selben Zeit an zwei Orten (Aufenthalte "
-            f"#{c['first_presence_id']} und #{c['second_presence_id']}).")
+    from . import zeit
+    changes = zeit.laden(conn, "characters")
 
-    # 2. Reisezeit unterschritten
-    rows = conn.execute("SELECT character_id, location_id, world_start, world_end FROM character_presence "
-                        "ORDER BY character_id, world_start").fetchall()
-    for a, b in zip(rows, rows[1:]):
-        if a[0] != b[0] or a[1] == b[1] or a[3] is None:
+    # 1. Reisezeit unterschritten: verlässt Ort A (Ort wird leer) und ist danach in Ort B
+    for char_id, items in changes.items():
+        moves = [c for c in items if c["feld"] == "location_id"]
+        for a, b, c in zip(moves, moves[1:], moves[2:]):
+            if a["wert"] is None or b["wert"] is not None or c["wert"] is None or a["wert"] == c["wert"]:
+                continue
+            gap = c["ab"] - b["ab"]
+            needed = fastest_time(conn, a["wert"], c["wert"])
+            if needed is not None and gap < needed - 1e-9:
+                add(char_id, "Reise", "hoch", f"reist von {places.get(a['wert'])} nach {places.get(c['wert'])} in "
+                    f"{gap:g}, schnellstens möglich sind {needed:g} Weltzeit-Einheiten.")
+
+    # 2. Tote Figuren in der Gegenwart (Zustand „tot“ oder Lebensspanne endet)
+    deaths = []
+    for char_id, items in changes.items():
+        died = min([c["ab"] for c in items if (c["feld"] == "status" and c["wert"] == "tot")
+                    or (c["feld"] == zeit.EXISTENZ and not c["wert"])] or [math.inf])
+        if died == math.inf:
             continue
-        gap = b[2] - a[3]
-        needed = fastest_time(conn, a[1], b[1])
-        if needed is not None and gap < needed - 1e-9:
-            add(a[0], "Reise", "hoch", f"reist von {places.get(a[1])} nach {places.get(b[1])} in {gap:g}, "
-                f"schnellstens möglich sind {needed:g} Weltzeit-Einheiten.")
-
-    # 3. Tote Figuren in der Gegenwart
-    deaths = conn.execute("SELECT character_id, MIN(world_time) FROM character_status_history WHERE status = 'tot' "
-                          "GROUP BY character_id").fetchall()
-    for char_id, died in deaths:
-        alive_later = conn.execute("SELECT MIN(world_time) FROM character_status_history WHERE character_id = ? "
-                                   "AND status = 'lebt' AND world_time > ?", (char_id, died)).fetchone()[0]
-        until = alive_later if alive_later is not None else math.inf
-        later = conn.execute("SELECT COUNT(*) FROM character_presence WHERE character_id = ? AND world_start > ? "
-                             "AND world_start < ?", (char_id, died, until)).fetchone()[0]
+        alive_again = min([c["ab"] for c in items if c["ab"] > died and ((c["feld"] == "status" and c["wert"] == "lebt")
+                                                                         or (c["feld"] == zeit.EXISTENZ and c["wert"]))]
+                          or [math.inf])
+        deaths.append((char_id, died, alive_again))
+    for char_id, died, until in deaths:
+        later = sum(1 for c in changes.get(char_id, []) if c["feld"] == "location_id" and c["wert"] is not None
+                    and died < c["ab"] < until)
         later += conn.execute("SELECT COUNT(*) FROM knowledge WHERE character_id = ? AND since_world_time > ? "
                               "AND since_world_time < ?", (char_id, died, until)).fetchone()[0]
         if later:
@@ -261,10 +263,11 @@ def check(conn: sqlite3.Connection, reveal: bool = False) -> dict:
             if char_id in ids and ep[4] not in ("rueckblende",) and ep[2] < until:
                 add(char_id, "Status", "hoch", f"spielt in Folge {ep[0]} „{ep[1]}“ mit, ist zu der Zeit aber tot.")
 
-    # 4. Jobs außerhalb der Lebenszeit
-    for char_id, died in deaths:
-        n = conn.execute("SELECT COUNT(*) FROM jobs WHERE character_id = ? AND from_world_time > ?",
-                         (char_id, died)).fetchone()[0]
+    # 3. Jobs außerhalb der Lebenszeit
+    job_life = zeit.laden(conn, "jobs")
+    for char_id, died, _until in deaths:
+        n = sum(1 for (jid, cid) in conn.execute("SELECT id, character_id FROM jobs WHERE character_id = ?", (char_id,))
+                if (zeit.lebensspanne(job_life.get(jid, []))["ab"] or -math.inf) > died)
         if n:
             add(char_id, "Status", "mittel", f"beginnt nach ihrem Tod (Weltzeit {died:g}) noch {n} Job(s).")
     return {"probleme": issues, "verborgen": hidden}

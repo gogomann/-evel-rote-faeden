@@ -7,6 +7,8 @@ Spoilerregel (serverseitig, fail-closed):
 
 Kanonregel für KI-Vorschläge:
 - Die KI darf anlegen und leere Felder ergänzen. Vorhandene Werte werden nie überschrieben.
+- Veränderungen über die Zeit (Figur wird Vampir, Platz wird Parkplatz) sind keine Überschreibung: Sie kommen als
+  Zeitstand „ab Weltzeit X“ dazu (Aktion „zeitstand“, zeit.py). Der Grundstand bleibt.
 """
 
 from __future__ import annotations
@@ -154,7 +156,6 @@ ENTITIES: dict[str, dict[str, Any]] = {
             ("cost", "Preis / Risiko", "textarea", False, False),
             ("people_id", "Genutzt / gekannt von Volk", "ref:peoples", False, False),
             ("location_id", "Ort", "ref:locations", False, False),
-            ("first_world_time", "Erstes Auftreten (Weltzeit)", "number", False, False),
             ("speed", "Reisegeschwindigkeit (Entfernungseinheiten je Weltzeit-Einheit)", "number", False, False),
             ("prep_time", "Vorbereitungszeit je Reise (Weltzeit-Einheiten)", "number", False, False),
         ],
@@ -198,6 +199,7 @@ ENTITIES: dict[str, dict[str, Any]] = {
             ("gender", "Geschlecht", "select:" + ",".join(GENDERS), False, False),
             ("people_id", "Volk", "ref:peoples", False, False),
             ("role", "Rolle", "text", False, False),
+            ("status", "Zustand", "select:lebt,verschollen,tot,unbekannt", False, False),
             ("location_id", "Lebt in (Ort)", "ref:locations", False, False),
             ("description", "Beschreibung", "textarea", False, False),
             ("voice_id", "Stimme (Hörbuch)", "text", False, False),
@@ -207,16 +209,12 @@ ENTITIES: dict[str, dict[str, Any]] = {
     "character_relations": {
         "label": "Familie & Beziehungen", "singular": "Beziehung", "title": "kind",
         "title_fmt": "{character_id__name} ist {kind} von {other_id__name}",
-        "list": [["character_id", "Figur"], ["kind", "ist … von"], ["other_id", "Bezugsfigur"], ["reason", "Grund"],
-                 ["since_world_time", "Seit"], ["ended_world_time", "Bruch"]],
+        "list": [["character_id", "Figur"], ["kind", "ist … von"], ["other_id", "Bezugsfigur"], ["reason", "Grund"]],
         "fields": [
             ("character_id", "Figur", "ref:characters", True, False),
             ("kind", "ist … von", "select:" + ",".join(RELATION_KINDS), True, False),
             ("other_id", "Bezugsfigur", "ref:characters", True, False),
             ("reason", "Grund der Verbindung", "textarea", False, False),
-            ("since_world_time", "Seit (Weltzeit)", "number", False, False),
-            ("ended_world_time", "Bruch seit (Weltzeit, leer = besteht)", "number", False, False),
-            ("break_reason", "Grund des Bruchs", "textarea", False, False),
             ("description", "Beschreibung", "textarea", False, False),
         ],
         "gaps": [],
@@ -240,8 +238,6 @@ ENTITIES: dict[str, dict[str, Any]] = {
             ("title", "Tätigkeit / Position", "text", True, False),
             ("organization_id", "Bei (Firma / Organisation)", "ref:organizations", False, False),
             ("location_id", "Ort", "ref:locations", False, False),
-            ("from_world_time", "Von (Weltzeit)", "number", False, False),
-            ("to_world_time", "Bis (Weltzeit, leer = aktuell)", "number", False, False),
             ("description", "Aufgaben, Fähigkeiten, Entwicklung", "textarea", False, False),
         ],
         "gaps": ["description"],
@@ -606,22 +602,54 @@ class _FmtDefault(dict):
         return "?"
 
 
+def _zeit_info(info: dict | None) -> dict | None:
+    """Zeitachse für die Oberfläche: Lebensspanne (__ab, __bis …) und Anzahl Zeitstände (__zeit)."""
+    return None if info is None else {k: info[k] for k in ("anzahl", "ab", "bis", "bis_anlass", "t", "geaendert", "spaeter")}
+
+
 def list_rows(conn: sqlite3.Connection, table: str, reveal: bool = False) -> dict:
+    from . import zeit
     _entity(table)
     rows = [dict(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
     hidden = sum(1 for r in rows if r["visibility"] != "offen")
     if not reveal:
         rows = [r for r in rows if r["visibility"] == "offen"]
     refs = _ref_names(conn, reveal)
-    return {"rows": [_project(table, r, reveal, refs) for r in rows], "hidden": hidden if not reveal else 0}
+    changes = zeit.laden(conn, table)
+    out = []
+    for r in rows:
+        item = _project(table, r, reveal, refs)
+        if zeit.zeitfaehig(table):
+            item["__zeit"] = _zeit_info(zeit.aufloesen(r, changes.get(r["id"], []), None, reveal)["__zeit"])
+        out.append(item)
+    return {"rows": out, "hidden": hidden if not reveal else 0}
 
 
-def get_row(conn: sqlite3.Connection, table: str, row_id: int, reveal: bool = False) -> dict:
+def get_row(conn: sqlite3.Connection, table: str, row_id: int, reveal: bool = False, at: float | None = None) -> dict:
+    """Datensatz im Grundstand – oder mit at: so, wie er zur Weltzeit at war (Zeitachse, zeit.py).
+    Gibt es ihn zu at (noch / nicht mehr), steht __zeit.existiert = False und die Werte zeigen den Grundstand."""
+    from . import zeit
     _entity(table)
     row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (row_id,)).fetchone()
     if row is None or (not reveal and row["visibility"] != "offen"):
         raise LookupError("Datensatz nicht gefunden.")
-    return _project(table, dict(row), reveal, _ref_names(conn, reveal))
+    raw = dict(row)
+    info = None
+    if zeit.zeitfaehig(table):
+        changes = zeit.staende(conn, table, row_id)
+        resolved = zeit.aufloesen(raw, changes, at, reveal)
+        if resolved is None:  # zu at gibt es ihn nicht
+            resolved = zeit.aufloesen(raw, changes, None, reveal)
+            resolved["__zeit"]["existiert"] = False
+            resolved["__zeit"]["t"] = at
+        else:
+            resolved["__zeit"]["existiert"] = True
+        info = resolved.pop("__zeit")
+        raw = resolved
+    out = _project(table, raw, reveal, _ref_names(conn, reveal))
+    if info is not None:
+        out["__zeit"] = dict(_zeit_info(info), existiert=info["existiert"])
+    return out
 
 
 def stats(conn: sqlite3.Connection) -> dict:
@@ -742,6 +770,8 @@ def delete_row(conn: sqlite3.Connection, table: str, row_id: int, reveal: bool =
         conn.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))
     except sqlite3.IntegrityError:
         raise ValidationError("Löschen nicht möglich: Andere Datensätze verweisen noch hierauf.")
+    from . import zeit
+    zeit.eintrag_entfernt(conn, table, row_id)
     audit(conn, "nutzer", "loeschen", table, row_id, backstage=current["visibility"] == "backstage")
 
 
@@ -787,13 +817,15 @@ def _op_visibility(op: dict) -> str:
     return vis if vis in VIS else default
 
 
-_ACTIONS = ("anlegen", "ergaenzen")
+_ACTIONS = ("anlegen", "ergaenzen", "zeitstand")
 _VIS_KEYS = ("sichtbarkeit", "visibility")
 # Schlüssel, die Modelle statt der deutschen Namen verwenden
 _OP_KEYS = {"aktion": ("action", "operation", "op"),
             "tabelle": ("table", "tabel", "table_name", "entity", "bereich"),
             "felder": ("fields", "values", "werte", "daten", "data"),
-            "sichtbarkeit": ("visibility",)}
+            "sichtbarkeit": ("visibility",),
+            "ab": ("weltzeit", "ab_weltzeit", "seit", "world_time", "from", "zeit", "zeitpunkt")}
+_ZEIT_KEYS = ("existiert",)  # zusätzliche „Felder“ einer Zeitstand-Operation (Lebensspanne)
 
 
 def repair_payload(payload: dict) -> list:
@@ -834,7 +866,7 @@ def repair_payload(payload: dict) -> list:
         felder, table = op.get("felder"), op.get("tabelle")
         if not isinstance(felder, dict) or table not in ENTITIES:
             continue
-        known = set(_field_map(table))
+        known = set(_field_map(table)) | (set(_ZEIT_KEYS) if op.get("aktion") == "zeitstand" else set())
         for key in [k for k in felder if k not in known]:
             if key in _VIS_KEYS:  # Sichtbarkeit gehört an die Operation, nicht in die Felder
                 value = felder.pop(key)
@@ -864,9 +896,16 @@ def validate_payload(payload: dict) -> list:
             errors.append(f"Operation {i}: kein Objekt.")
             continue
         action, table, felder = op.get("aktion"), op.get("tabelle"), op.get("felder")
-        if action not in ("anlegen", "ergaenzen"):
+        if action not in _ACTIONS:
             errors.append(f"Operation {i}: unbekannte Aktion {action!r}"
-                          + (" (Schlüssel 'aktion' fehlt; erwartet 'anlegen' oder 'ergaenzen')." if action is None else "."))
+                          + (" (Schlüssel 'aktion' fehlt; erwartet 'anlegen', 'ergaenzen' oder 'zeitstand')."
+                             if action is None else "."))
+        for key in ("ab", "bis"):
+            if op.get(key) not in (None, "") and not _is_number(op.get(key)):
+                errors.append(f"Operation {i}: '{key}' muss eine Weltzeit (Zahl) sein.")
+        if action == "zeitstand":
+            errors += _validate_zeitstand(op, i)
+            continue
         if table not in ENTITIES:
             errors.append(f"Operation {i}: unbekannte Tabelle {table!r}"
                           + (" (Schlüssel 'tabelle' fehlt)." if table is None else "."))
@@ -883,6 +922,34 @@ def validate_payload(payload: dict) -> list:
             refs.add(str(op["ref"]))
         if action == "ergaenzen" and not isinstance(op.get("id"), int):
             errors.append(f"Operation {i}: 'ergaenzen' braucht eine numerische id.")
+    return errors
+
+
+def _is_number(value: Any) -> bool:
+    try:
+        float(value)
+        return not isinstance(value, bool)
+    except (TypeError, ValueError):
+        return False
+
+
+def _validate_zeitstand(op: dict, i: int) -> list:
+    from . import zeit
+    table, felder, target = op.get("tabelle"), op.get("felder"), op.get("id")
+    if table not in zeit.TABELLEN:
+        return [f"Operation {i}: 'zeitstand' geht nur für {', '.join(zeit.TABELLEN)} (nicht {table!r})."]
+    errors = []
+    if not _is_number(op.get("ab")):
+        errors.append(f"Operation {i}: 'zeitstand' braucht \"ab\" (Weltzeit als Zahl).")
+    if not (isinstance(target, int) or (isinstance(target, str) and target.startswith("@"))):
+        errors.append(f"Operation {i}: 'zeitstand' braucht \"id\" (bestehende id oder \"@kurzname\").")
+    if not isinstance(felder, dict) or not felder:
+        errors.append(f"Operation {i}: 'zeitstand' braucht \"felder\" mit den neuen Werten.")
+        return errors
+    allowed = {f[0] for f in zeit.felder(table)} | set(_ZEIT_KEYS)
+    wrong = set(felder) - allowed
+    if wrong:
+        errors.append(f"Operation {i}: {sorted(wrong)} ändern sich nicht über die Zeit (erlaubt: {', '.join(sorted(allowed))}).")
     return errors
 
 
@@ -947,8 +1014,14 @@ def _describe_op(op: dict, reveal: bool, refs: dict, new_refs: dict) -> dict:
                 value = refs.get(target, {}).get(value, f"#{value}")
         shown.append({"label": labels[key][1] if key in labels else key, "wert": value})
     target_name = None
-    if op.get("aktion") == "ergaenzen" and known and isinstance(op.get("id"), int):
+    if op.get("aktion") in ("ergaenzen", "zeitstand") and known and isinstance(op.get("id"), int):
         target_name = refs.get(table, {}).get(op["id"], f"#{op['id']}")
+    elif op.get("aktion") == "zeitstand" and isinstance(op.get("id"), str):
+        target_name = new_refs.get(op["id"].lstrip("@"), op["id"]) + " (neu)"
+    if op.get("aktion") == "zeitstand" or op.get("ab") not in (None, "") or op.get("bis") not in (None, ""):
+        when = [f"ab Weltzeit {op['ab']}" if op.get("ab") not in (None, "") else "",
+                f"bis {op['bis']}" if op.get("bis") not in (None, "") else ""]
+        shown.insert(0, {"label": "Zeit", "wert": " ".join(w for w in when if w) + (f" ({op['anlass']})" if op.get("anlass") else "")})
     return {
         "aktion": op.get("aktion"),
         "tabelle": table,
@@ -999,7 +1072,7 @@ def apply_proposal(conn: sqlite3.Connection, proposal_id: int) -> dict:
     if errors:
         raise ValidationError("Vorschlag ungültig: " + " ".join(errors))
     report = _apply_operations(conn, payload["operationen"])
-    if report["angelegt"] == 0 and report["ergaenzt"] == 0 and report["fehlgeschlagen"]:
+    if report["angelegt"] == 0 and report["ergaenzt"] == 0 and not report["zeitstaende"] and report["fehlgeschlagen"]:
         raise ValidationError("Keine Operation ließ sich übernehmen: " + " ".join(report["hinweise"]))
     conn.execute(
         "UPDATE proposals SET status='uebernommen', result=?, decided_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -1031,7 +1104,7 @@ def check_operations(conn: sqlite3.Connection, operations: list) -> dict:
     Die Operationen selbst bleiben unverändert: Die Selbstheilung läuft auf einer Kopie und bei der Übernahme erneut."""
     errors = validate_payload({"operationen": operations})
     if errors:
-        return {"angelegt": 0, "ergaenzt": 0, "uebersprungen": 0, "fehlgeschlagen": len(operations),
+        return {"angelegt": 0, "ergaenzt": 0, "zeitstaende": 0, "uebersprungen": 0, "fehlgeschlagen": len(operations),
                 "hinweise": errors, "refs": {}, "fehler_refs": {}, "ersetzt": {}}
     conn.execute("SAVEPOINT probelauf")
     try:
@@ -1130,14 +1203,30 @@ def _resolve_field(table: str, column: str, value: Any, created: dict, replaced:
 
 
 def _apply_operations(conn: sqlite3.Connection, operations: list) -> dict:
+    from . import zeit
     created: dict = {}
-    report = {"angelegt": 0, "ergaenzt": 0, "uebersprungen": 0, "fehlgeschlagen": 0, "hinweise": [], "refs": created,
-              "fehler_refs": {}, "ersetzt": {}}
+    report = {"angelegt": 0, "ergaenzt": 0, "zeitstaende": 0, "uebersprungen": 0, "fehlgeschlagen": 0, "hinweise": [],
+              "refs": created, "fehler_refs": {}, "ersetzt": {}}
     for number, op in enumerate(operations, 1):
         table = op["tabelle"]
         label = f"{ENTITIES[table]['singular']} (Operation {number})"
         conn.execute("SAVEPOINT op")
         try:
+            if op["aktion"] == "zeitstand":
+                target = op["id"]
+                if isinstance(target, int):
+                    target = _resolve_field(table, "id", target, created, report["ersetzt"])
+                    target = report["ersetzt"].get(f"{table}:{op['id']}", target)
+                target = _resolve(target, created)
+                values = {k: (v if k in _ZEIT_KEYS else _resolve_field(table, k, v, created, report["ersetzt"]))
+                          for k, v in op["felder"].items()}
+                event = _resolve(op.get("ereignis"), created) if op.get("ereignis") not in (None, "") else None
+                zeit.setzen(conn, table, int(target), op["ab"], values, anlass=op.get("anlass"),
+                            event_id=event if isinstance(event, int) else None, actor="ki",
+                            visibility=op.get("sichtbarkeit"))
+                report["zeitstaende"] += 1
+                conn.execute("RELEASE op")
+                continue
             _heal_operation(conn, op, label, report)
             data = {k: _resolve_field(table, k, v, created, report["ersetzt"]) for k, v in op["felder"].items()}
             if op["aktion"] == "anlegen":
@@ -1145,6 +1234,7 @@ def _apply_operations(conn: sqlite3.Connection, operations: list) -> dict:
                 if op.get("ref"):
                     created[str(op["ref"])] = new_id
                 report["angelegt"] += 1
+                _lebensspanne_aus_op(conn, table, new_id, op, report)
             else:
                 result = update_row(conn, table, op["id"], data, actor="ki", reveal=True, only_empty=True)
                 if op.get("ref"):
@@ -1154,6 +1244,15 @@ def _apply_operations(conn: sqlite3.Connection, operations: list) -> dict:
                 if result["skipped"]:
                     report["uebersprungen"] += len(result["skipped"])
                     report["hinweise"].append(f"{label}: vorhandene Werte nicht überschrieben.")
+                _lebensspanne_aus_op(conn, table, op["id"], op, report, only_empty=True)
+            for extra in op.get("zeitstaende") or []:  # Verlauf gleich mitgeliefert (z. B. aus einer Parallelwelt)
+                if isinstance(extra, dict) and _is_number(extra.get("ab")) and isinstance(extra.get("felder"), dict):
+                    target_id = created.get(str(op.get("ref"))) if op["aktion"] == "anlegen" else op["id"]
+                    values = {k: (v if k in _ZEIT_KEYS else _resolve_field(table, k, v, created, report["ersetzt"]))
+                              for k, v in extra["felder"].items()}
+                    zeit.setzen(conn, table, int(target_id), extra["ab"], values, anlass=extra.get("anlass"), actor="ki",
+                                visibility=extra.get("sichtbarkeit"))
+                    report["zeitstaende"] += 1
             conn.execute("RELEASE op")
         except (ValidationError, LookupError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
             conn.execute("ROLLBACK TO op")
@@ -1164,6 +1263,28 @@ def _apply_operations(conn: sqlite3.Connection, operations: list) -> dict:
             if op.get("ref"):
                 report["fehler_refs"][str(op["ref"])] = str(exc).strip("'\"")
     return report
+
+
+def _lebensspanne_aus_op(conn: sqlite3.Connection, table: str, row_id: int, op: dict, report: dict,
+                         only_empty: bool = False) -> None:
+    """„ab“/„bis“ an anlegen/ergaenzen = Lebensspanne (Zeitachse). Beim Ergänzen nur, wenn noch keine gesetzt ist."""
+    from . import zeit
+    ab, bis = op.get("ab"), op.get("bis")
+    if (ab in (None, "") and bis in (None, "")) or not zeit.zeitfaehig(table):
+        return
+    if only_empty:
+        life = zeit.lebensspanne(zeit.staende(conn, table, row_id))
+        ab = ab if life["ab"] is None else None
+        bis = bis if life["bis"] is None else None
+        if ab in (None, "") and bis in (None, ""):
+            return
+    if ab not in (None, ""):
+        zeit.setzen(conn, table, row_id, ab, {"existiert": True}, actor="ki")
+        report["zeitstaende"] += 1
+    if bis not in (None, ""):
+        zeit.setzen(conn, table, row_id, bis, {"existiert": False}, anlass=op.get("bis_anlass") or op.get("anlass"),
+                    actor="ki")
+        report["zeitstaende"] += 1
 
 
 def reject_proposal(conn: sqlite3.Connection, proposal_id: int) -> None:
@@ -1279,15 +1400,15 @@ def revert_answer(conn: sqlite3.Connection, proposal_id: int) -> None:
 
 # ---------------------------------------------------------------- Kanon-Export für die KI
 
-def canon_snapshot(conn: sqlite3.Connection) -> dict:
-    """Vollständiger Kanon inkl. Backstage – NUR für die KI, nie an die Oberfläche."""
+def canon_snapshot(conn: sqlite3.Connection, at: float | None = None) -> dict:
+    """Vollständiger Kanon inkl. Backstage – NUR für die KI, nie an die Oberfläche.
+    at=None: Grundstand jedes Eintrags plus „verlauf“ (Zeitstände: ab Weltzeit X gilt Feld = Wert).
+    at=T: so, wie die Welt zur Weltzeit T ist (frühere Werte unter „frueher“, Späteres bleibt weg)."""
+    from . import zeit
     out = {}
     for table, cfg in ENTITIES.items():
         cols = ["id"] + [f[0] for f in cfg["fields"]] + ["visibility"]
-        rows = []
-        for r in conn.execute(f"SELECT {', '.join(cols)} FROM {table} ORDER BY id"):
-            rows.append({k: v for k, v in dict(r).items() if not _empty(v)})
-        out[table] = rows
+        out[table] = zeit.snapshot_rows(conn, table, cols, at)
     return out
 
 
@@ -1315,6 +1436,29 @@ def search(conn: sqlite3.Connection, query: str, reveal: bool = False, limit: in
             snippet = ("…" if pos > 40 else "") + text[max(0, pos - 40):pos + 80] + ("…" if pos + 80 < len(text) else "")
             hits.append({"table": table, "table_label": cfg["label"], "id": row["id"],
                          "title": _title(table, row), "snippet": snippet})
+    # Zeitstände: „Parkplatz“ findet den Platz, der zuerst Dorfplatz hieß
+    seen = {(h["table"], h["id"]) for h in hits}
+    sql = "SELECT z.tabelle, z.eintrag_id, z.ab, z.feld, z.wert FROM zeitstaende z WHERE z.wert LIKE ?"
+    if not reveal:
+        sql += " AND z.visibility = 'offen'"
+    try:
+        found = conn.execute(sql + " ORDER BY z.ab LIMIT ?", (needle, limit)).fetchall()
+    except sqlite3.OperationalError:
+        found = []
+    for z in found:
+        table = z["tabelle"]
+        if table not in ENTITIES or (table, z["eintrag_id"]) in seen:
+            continue
+        spec = _field_map(table).get(z["feld"])
+        if spec is None or spec[2] not in ("text", "textarea") and not spec[2].startswith("select:") or (spec[4] and not reveal):
+            continue
+        row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (z["eintrag_id"],)).fetchone()
+        if row is None or (not reveal and row["visibility"] != "offen"):
+            continue
+        seen.add((table, z["eintrag_id"]))
+        hits.append({"table": table, "table_label": ENTITIES[table]["label"], "id": row["id"],
+                     "title": _title(table, dict(row)),
+                     "snippet": f"ab Weltzeit {z['ab']:g}: {spec[1]} = {json.loads(z['wert']) if z['wert'] else '—'}"})
     return hits[:limit]
 
 
@@ -1389,12 +1533,14 @@ def character_dossier(conn: sqlite3.Connection, character_id: int, reveal: bool 
             continue
         if not reveal and other_name == "🔒 verborgen":
             continue
+        life = r.get("__zeit") or {}
         entry = {"beziehung_id": r["id"], "art": kind, "figur_id": other, "name": other_name,
-                 "seit": r.get("since_world_time"), "beschreibung": r.get("description"), "grund": r.get("reason"),
-                 "bruch": r.get("ended_world_time"), "bruch_grund": r.get("break_reason")}
+                 "seit": life.get("ab"), "beschreibung": r.get("description"), "grund": r.get("reason"),
+                 "bruch": life.get("bis"), "bruch_grund": life.get("bis_anlass")}
         (family if kind in FAMILY_KINDS else relations).append(entry)
-    jobs = sorted([j for j in data["jobs"] if j["character_id"] == character_id],
-                  key=lambda j: (j.get("from_world_time") is None, j.get("from_world_time") or 0))
+    jobs = [dict(j, von=(j.get("__zeit") or {}).get("ab"), bis=(j.get("__zeit") or {}).get("bis"))
+            for j in data["jobs"] if j["character_id"] == character_id]
+    jobs.sort(key=lambda j: (j["von"] is None, j["von"] or 0))
     org_ids = {j.get("organization_id") for j in jobs}
     pov = [t for t in data["threads"] if t.get("pov_id") == character_id]
     pov_ids = {t["id"] for t in pov}

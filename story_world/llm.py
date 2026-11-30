@@ -20,6 +20,7 @@ class LLMError(RuntimeError):
 
 
 def _schema_description() -> str:
+    from . import zeit
     lines = []
     for table, cfg in service.ENTITIES.items():
         parts = []
@@ -27,6 +28,9 @@ def _schema_description() -> str:
             spec = f"{column} ({label}; {ftype}{'; Pflicht' if required else ''}{'; GEHEIM' if secret else ''})"
             parts.append(spec)
         lines.append(f"- {table} [{cfg['label']}]: " + ", ".join(parts))
+    fixed = "; ".join(f"{t}: {', '.join(sorted(f))} bleiben fest" for t, f in zeit.TABELLEN.items() if f)
+    lines.append(f"ZEITACHSE (\"zeitstand\", \"ab\"/\"bis\") für: {', '.join(zeit.TABELLEN)} – alle Spalten "
+                 f"außer ({fixed}); Lebensspanne über \"existiert\": true/false.")
     return "\n".join(lines)
 
 
@@ -37,6 +41,13 @@ und füllst Lücken – stimmig, glaubwürdig, hoffnungsvoll im Ton (an Star Tre
 VERBINDLICH:
 1. Die Projektdokumente und der bestehende Kanon sind fixiert. Nichts davon widersprechen.
    Vorhandene Werte niemals ändern – nur Neues anlegen oder LEERE Felder ergänzen.
+   ZEIT: Die Felder eines Datensatzes sind sein GRUNDSTAND (wie er beginnt); "verlauf" listet, was ab welcher Weltzeit
+   anders gilt. Verändert sich etwas im Lauf der Zeit – eine Figur wird verwandelt (Mensch → Vampir/Halbfee), stirbt
+   oder heißt anders, ein Ort wird umgebaut oder umbenannt (Dorfplatz → Paradeplatz → Parkplatz), eine Beziehung
+   zerbricht, eine Firma zieht um –, ist das KEIN Widerspruch und keine Rückfrage wert: Lege einen Zeitstand an
+   ({"aktion": "zeitstand", …} mit "ab" = Weltzeit, ab der es gilt). Wer zu einer Zeit über den Eintrag spricht,
+   kennt nur den Stand von damals. Beginn und Ende (Geburt/Tod, Gründung/Auflösung, Beziehung beginnt/endet) als
+   "ab"/"bis" beim Anlegen oder als Zeitstand mit "existiert": true/false.
 2. Impulse des Nutzers sind verbindliche Fakten. Baue sie ein und entwickle sie weiter.
 3. Weltzeit ist immer eine Zahl im Master-Kalender. In Texten nie Tageszahlen nennen.
 4. Wissen ohne normale Erreichbarkeit braucht eine Quelle. Keine zusätzlichen Kommunikationsgrenzen erfinden.
@@ -59,8 +70,11 @@ ANTWORTE AUSSCHLIESSLICH MIT EINEM JSON-OBJEKT:
   "operationen": [
     {"aktion": "anlegen", "tabelle": "<tabelle>", "ref": "kurzname", "sichtbarkeit": "offen|backstage",
      "felder": {"<spalte>": "<wert>"}},
-    {"aktion": "ergaenzen", "tabelle": "<tabelle>", "id": <bestehende id>, "felder": {"<leere spalte>": "<wert>"}}
+    {"aktion": "ergaenzen", "tabelle": "<tabelle>", "id": <bestehende id>, "felder": {"<leere spalte>": "<wert>"}},
+    {"aktion": "zeitstand", "tabelle": "<tabelle>", "id": <bestehende id oder "@kurzname">, "ab": <Weltzeit>,
+     "felder": {"<spalte>": "<neuer wert>"}, "anlass": "warum (kurz)", "ereignis": <optional id oder "@kurzname">}
   ],
+  (bei "anlegen" optional "ab": <Weltzeit Beginn>, "bis": <Weltzeit Ende>, "bis_anlass": "warum es endet")
   "rueckfragen": [{"frage": "nur bei echtem Widerspruch zu fixierten Regeln, sonst leere Liste",
                    "optionen": ["Möglichkeit A", "Möglichkeit B", "Möglichkeit C"]}]
 }
@@ -93,13 +107,27 @@ def build_messages(conn: sqlite3.Connection, task: str) -> list:
     user = (
         f"{vorlage.world_header(conn)}\n\n"
         f"PROJEKTDOKUMENTE:\n{_read_context_docs(conn)}\n\n"
-        f"AKTUELLER KANON (JSON, inkl. backstage):\n{canon}\n\n"
+        f"AKTUELLER KANON (JSON, inkl. backstage; Felder = Grundstand, \"verlauf\" = Zeitstände):\n{canon}\n\n"
+        f"{_zeit_hinweis(conn)}"
         f"AUFTRAG:\n{task}"
     )
     return [
         {"role": "system", "content": SYSTEM_PROMPT + _schema_description()},
         {"role": "user", "content": user},
     ]
+
+
+def _zeit_hinweis(conn: sqlite3.Connection) -> str:
+    """Wo die Welt zeitlich steht – damit Zeitstände und Ereignisse eine passende Weltzeit bekommen."""
+    from . import zeit
+    span = zeit.bereich(conn)
+    latest = conn.execute("SELECT MAX(world_time) FROM events").fetchone()[0]
+    parts = []
+    if latest is not None:
+        parts.append(f"späteste Weltzeit eines Ereignisses: {latest:g}")
+    if span.get("jetzt") is not None:
+        parts.append(f"Zeit-Cursor (Gegenwart der Stränge): {span['jetzt']:g}")
+    return ("WELTZEIT: " + "; ".join(parts) + "\n\n") if parts else ""
 
 
 def impulse_content(impulse: dict) -> str:
@@ -121,9 +149,12 @@ def impulse_task(impulse: dict) -> str:
             "Dies ist ein Abschnitt aus einem Text des Nutzers, der als GRUNDLAGE der Welt dient. Übernimm daraus, was "
             "für die Welt gilt: Figuren, Völker, Orte, Technik, Ereignisse, Weltregeln, Wissen, Stränge, Rätsel. "
             "Was schon im Kanon steht, nur ergänzen (per 'ergaenzen' mit id), nicht doppelt anlegen. Erfinde nichts "
-            "Wesentliches hinzu; fülle nur, was zum Verständnis nötig ist. Widerspricht der Text dem Kanon, überschreibe "
-            "nichts, sondern nenne den Widerspruch unter 'rueckfragen'. Enthält der Abschnitt kein neues Weltwissen, "
-            "antworte mit leerer Operationsliste.\n"
+            "Wesentliches hinzu; fülle nur, was zum Verständnis nötig ist. Der Text läuft in der Zeit vorwärts: Hat sich "
+            "seit dem Kanon etwas verändert (Figur verwandelt oder gestorben, neuer Name, Ort umgebaut, Beziehung "
+            "zerbrochen), ist das KEIN Widerspruch – lege per 'zeitstand' an, ab welcher Weltzeit es gilt (passend zu "
+            "den Ereignissen dieses Abschnitts, meist nach der spätesten Weltzeit im Kanon). Nur einen ECHTEN Widerspruch "
+            "(beides kann nicht zur selben Zeit stimmen) nennst du unter 'rueckfragen', ohne etwas zu überschreiben. "
+            "Enthält der Abschnitt kein neues Weltwissen, antworte mit leerer Operationsliste.\n"
             f"Titel: {impulse['title']}\n{impulse_content(impulse)}"
         )
     return (

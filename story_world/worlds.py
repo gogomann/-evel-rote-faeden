@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -41,6 +42,8 @@ def path_for(slug: str) -> Path:
 def open_world(slug: str):
     path = path_for(slug)
     if not path.exists():
+        if (worlds_dir() / f"{slug}.tresor.json").exists():
+            raise LookupError("Diese Welt ist gesperrt – bitte erst mit dem Passwort entsperren.")
         raise LookupError("Welt nicht gefunden.")
     conn = connect(path)
     conn.execute("PRAGMA busy_timeout = 5000")
@@ -61,16 +64,36 @@ def list_worlds() -> list:
         slug = path.stem
         if not SLUG_RE.match(slug):
             continue
-        name, description = slug, ""
+        name, description, parallel = slug, "", None
         try:
             with open_world(slug) as conn:
                 m = service.meta(conn)
                 name = m.get("name", slug)
                 description = m.get("beschreibung", "")
+                parallel = _parallel_von(m.get("abzweig"))
         except (sqlite3.DatabaseError, RuntimeError) as exc:
             description = f"Fehler beim Öffnen: {exc}"
-        out.append({"slug": slug, "name": name, "beschreibung": description})
-    return out
+        out.append({"slug": slug, "name": name, "beschreibung": description, "parallel_von": parallel,
+                    "geschuetzt": (worlds_dir() / f"{slug}.tresor.json").exists()})
+    from . import tresor
+    out += tresor.gesperrte_welten()
+    return sorted(out, key=lambda w: w["slug"])
+
+
+def belegt(slug: str) -> bool:
+    """Kurzname vergeben (auch von einer gesperrten Welt)?"""
+    return path_for(slug).exists() or (worlds_dir() / f"{slug}.tresor.json").exists()
+
+
+def _parallel_von(raw) -> dict | None:
+    """Parallelwelt? → {slug, name, am} der Urwelt (siehe parallelwelt.py)."""
+    try:
+        data = json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("von"):
+        return None
+    return {"slug": data["von"], "name": data.get("von_name") or data["von"], "am": data.get("am")}
 
 
 def create_world(name: str, description: str = "", seed: bool = True) -> str:
@@ -78,7 +101,7 @@ def create_world(name: str, description: str = "", seed: bool = True) -> str:
         raise service.ValidationError("Name der Welt fehlt.")
     slug = slugify(name)
     path = path_for(slug)
-    if path.exists():
+    if belegt(slug):
         raise service.ValidationError(f"Eine Welt „{slug}“ existiert bereits.")
     conn = connect(path)
     try:
@@ -137,3 +160,126 @@ def restore_backup(filename: str) -> str:
         service.set_meta(conn, "name", f"{name} (wiederhergestellt {_time.strftime('%d.%m. %H:%M')})")
         service.audit(conn, "nutzer", "wiederherstellung", detail=f"{filename}; Fremdschlüsselprobleme: {len(problems)}")
     return slug
+
+
+# ---------------------------------------------------------------- Steckbrief (Einstellungen → Diese Welt)
+
+def _size(path: Path) -> tuple:
+    """(Bytes, Dateien) einer Datei oder eines Ordners (rekursiv)."""
+    if path.is_file():
+        return path.stat().st_size, 1
+    total = count = 0
+    if path.is_dir():
+        for item in path.rglob("*"):
+            if item.is_file():
+                total += item.stat().st_size
+                count += 1
+    return total, count
+
+
+def _backups_of(slug: str, mit_tresor: bool = False) -> list:
+    """Sicherungen dieser Welt (Dateiname <slug>-<anlass>-<zeit>.sqlite3, verschlüsselt mit .swt dahinter);
+    längere Namen anderer Welten zählen nicht mit."""
+    folder = worlds_dir() / "backups"
+    if not folder.exists():
+        return []
+    others = {p.name.split(".", 1)[0] for p in list(worlds_dir().glob("*.sqlite3")) + list(worlds_dir().glob("*.tresor.json"))}
+    others = [o for o in others if o != slug and o.startswith(slug + "-")]
+    stamp = re.compile(r"-\d{8}-\d{6}-\d{6}$")
+    patterns = [f"{slug}-*.sqlite3"] + ([f"{slug}-*.sqlite3.swt"] if mit_tresor else [])
+    found = [p for pattern in patterns for p in folder.glob(pattern)]
+    return [p for p in found if stamp.search(p.name.split(".", 1)[0])
+            and not any(p.name.startswith(o + "-") for o in others)]
+
+
+def _one(conn: sqlite3.Connection, sql: str, args: tuple = ()):
+    try:
+        row = conn.execute(sql, args).fetchone()
+    except sqlite3.OperationalError:  # ältere Datenbank ohne diese Tabelle/Spalte
+        return None
+    return row[0] if row else None
+
+
+def _local(ts):
+    """SQLite-CURRENT_TIMESTAMP (UTC) → Ortszeit „JJJJ-MM-TT HH:MM“."""
+    import calendar
+    import time as _time
+    try:
+        return _time.strftime("%Y-%m-%d %H:%M", _time.localtime(calendar.timegm(_time.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S"))))
+    except (TypeError, ValueError):
+        return ts
+
+
+def steckbrief(slug: str, reveal: bool = False) -> dict:
+    """Alle Eckdaten einer Welt: Name, seit wann, Größe auf der Platte, Bestand, Folgen, Hörbücher, KI-Nutzung, Offenes."""
+    import time as _time
+    path = path_for(slug)
+    with open_world(slug) as conn:
+        m = service.meta(conn)
+        stats = service.stats(conn)
+        gaps = service.gaps(conn, reveal)
+        angelegt = _local(_one(conn, "SELECT MIN(ts) FROM audit_log WHERE action = 'welt_angelegt'")
+                          or _one(conn, "SELECT MIN(ts) FROM audit_log"))
+        geaendert = _local(_one(conn, "SELECT MAX(ts) FROM audit_log"))
+        folgen = {
+            "anzahl": _one(conn, "SELECT COUNT(*) FROM episodes WHERE COALESCE(form, 'folge') <> 'geschichte'") or 0,
+            "geschichten": _one(conn, "SELECT COUNT(*) FROM episodes WHERE form = 'geschichte'") or 0,
+            "woerter": _one(conn, "SELECT COALESCE(SUM(word_count), 0) FROM episodes") or 0,
+            "erste": _one(conn, "SELECT MIN(created_at) FROM episodes"),
+            "letzte": _one(conn, "SELECT title FROM episodes ORDER BY COALESCE(created_at, '') DESC, id DESC LIMIT 1"),
+            "letzte_am": _one(conn, "SELECT MAX(created_at) FROM episodes"),
+            "nicht_fertig": _one(conn, "SELECT COUNT(*) FROM episodes WHERE status <> 'fertig'") or 0,
+        }
+        weltzeit = {"bis": _one(conn, "SELECT MAX(world_end) FROM episodes"),
+                    "von": _one(conn, "SELECT MIN(world_start) FROM episodes"),
+                    "straenge_aktiv": _one(conn, "SELECT COUNT(*) FROM threads WHERE status = 'aktiv'") or 0}
+        ki = {"laeufe": _one(conn, "SELECT COUNT(*) FROM ai_runs") or 0,
+              "laeufe_fehler": _one(conn, "SELECT COUNT(*) FROM ai_runs WHERE status = 'fehler'") or 0,
+              "aufrufe": _one(conn, "SELECT COUNT(*) FROM ai_calls") or 0,
+              "zeichen": _one(conn, "SELECT COALESCE(SUM(prompt_chars), 0) + COALESCE(SUM(response_chars), 0) FROM ai_calls") or 0,
+              "modelle": [r[0] for r in conn.execute("SELECT model, COUNT(*) n FROM ai_calls WHERE model IS NOT NULL "
+                                                     "GROUP BY model ORDER BY n DESC LIMIT 8")]
+              if _one(conn, "SELECT COUNT(*) FROM ai_calls") else [],
+              "letzter_lauf": _local(_one(conn, "SELECT MAX(started_at) FROM ai_runs"))}
+        offen = {"luecken": len(gaps["items"]) + gaps["hidden"],
+                 "vorschlaege": _one(conn, "SELECT COUNT(*) FROM proposals WHERE status = 'offen'") or 0,
+                 "impulse": _one(conn, "SELECT COUNT(*) FROM impulses WHERE status = 'offen'") or 0,
+                 "raetsel": _one(conn, "SELECT COUNT(*) FROM mysteries WHERE status <> 'aufgeloest'") or 0,
+                 "codes": _one(conn, "SELECT COUNT(*) FROM codes WHERE COALESCE(resolved, 0) = 0") or 0}
+        schema = _one(conn, "PRAGMA user_version")
+        aenderungen = _one(conn, "SELECT COUNT(*) FROM audit_log") or 0
+    from . import tresor
+    db = sum(_size(p)[0] for p in (path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")))
+    audio, audio_files = _size(worlds_dir() / "audio" / slug)
+    hoerbuecher = len(list((worlds_dir() / "audio" / slug).glob("*.mp3"))) if (worlds_dir() / "audio" / slug).is_dir() else 0
+    backups = _backups_of(slug, mit_tresor=True)
+    backup_bytes = sum(p.stat().st_size for p in backups)
+    return {
+        "slug": slug, "name": m.get("name", slug), "beschreibung": m.get("beschreibung", ""),
+        "datei": str(path), "parallel_von": _parallel_von(m.get("abzweig")),
+        "angelegt": angelegt, "geaendert": geaendert or _time.strftime("%Y-%m-%d %H:%M", _time.localtime(path.stat().st_mtime)),
+        "groesse": {"datenbank": db, "audio": audio, "audio_dateien": audio_files, "hoerbuecher": hoerbuecher,
+                    "sicherungen": backup_bytes, "sicherungen_anzahl": len(backups), "gesamt": db + audio + backup_bytes},
+        "bestand": stats, "folgen": folgen, "weltzeit": weltzeit, "ki": ki, "offen": offen,
+        "aenderungen": aenderungen, "schema": schema, "tresor": tresor.status(slug),
+    }
+
+
+def umbenennen(slug: str, name: str, beschreibung: str | None = None) -> dict:
+    """Anzeigename (und Beschreibung) ändern. Datei und Ordner behalten ihren Kurznamen, damit Hörbücher, Exporte,
+    Sicherungen und Parallelwelten ihre Verweise behalten."""
+    name = (name or "").strip()
+    if not name:
+        raise service.ValidationError("Name der Welt fehlt.")
+    if len(name) > 120:
+        raise service.ValidationError("Name bitte höchstens 120 Zeichen.")
+    with open_world(slug) as conn:
+        old = service.meta(conn).get("name", slug)
+        service.set_meta(conn, "name", name)
+        if beschreibung is not None:
+            service.set_meta(conn, "beschreibung", beschreibung.strip()[:2000])
+        if old != name:
+            service.audit(conn, "nutzer", "welt_umbenannt", detail=f"{old} → {name}")
+    from . import tresor
+    tresor.name_aktualisieren(slug, name)
+    return {"slug": slug, "name": name}

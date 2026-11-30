@@ -19,49 +19,31 @@ def initialize(connection: sqlite3.Connection) -> None:
 
 
 def character_at(connection: sqlite3.Connection, character_id: int, world_time: float) -> dict:
-    """Return only recorded status, presence and knowledge valid at world_time.
+    """Return only recorded status, place and knowledge valid at world_time (Zeitachse: zeitstaende).
 
     Absence of a recorded status or location means unknown, not dead or absent.
     This is not a complete world snapshot or an authorization boundary.
     """
-    character = connection.execute(
-        "SELECT id, name, people_id FROM characters WHERE id = ?", (character_id,)
-    ).fetchone()
+    from .zeit import aufloesen, staende
+    character = connection.execute("SELECT * FROM characters WHERE id = ?", (character_id,)).fetchone()
     if character is None:
         raise ValueError(f"Unbekannte Figur: {character_id}")
-    status = connection.execute(
-        "SELECT status FROM character_status_history WHERE character_id = ? AND world_time <= ? "
-        "ORDER BY world_time DESC LIMIT 1", (character_id, world_time)
-    ).fetchone()
-    locations = connection.execute(
-        "SELECT l.id, l.name FROM character_presence p JOIN locations l ON l.id = p.location_id "
-        "WHERE p.character_id = ? AND p.world_start <= ? AND (p.world_end IS NULL OR p.world_end > ?) "
-        "ORDER BY l.id", (character_id, world_time, world_time)
-    ).fetchall()
+    state = aufloesen(dict(character), staende(connection, "characters", character_id), world_time) or {}
+    place = state.get("location_id")
+    locations = connection.execute("SELECT id, name FROM locations WHERE id = ?", (place,)).fetchall() if place else []
     knowledge = connection.execute(
         "SELECT content, since_world_time, source, status FROM knowledge "
         "WHERE character_id = ? AND since_world_time <= ? ORDER BY since_world_time, id",
         (character_id, world_time),
     ).fetchall()
     return {
-        "character": dict(character),
-        "status": status["status"] if status else "unbekannt",
+        "character": {"id": character["id"], "name": state.get("name", character["name"]),
+                      "people_id": state.get("people_id", character["people_id"])},
+        "existiert": bool(state),
+        "status": state.get("status") or "unbekannt",
         "locations": [dict(row) for row in locations],
         "knowledge": [dict(row) for row in knowledge],
     }
-
-
-def presence_conflicts(connection: sqlite3.Connection) -> list[dict]:
-    """Find overlapping presence at different locations; interval ends are exclusive."""
-    rows = connection.execute(
-        "SELECT a.character_id, a.id AS first_presence_id, b.id AS second_presence_id "
-        "FROM character_presence a JOIN character_presence b "
-        "ON a.character_id = b.character_id AND a.id < b.id AND a.location_id <> b.location_id "
-        "AND (a.world_end IS NULL OR b.world_start < a.world_end) "
-        "AND (b.world_end IS NULL OR a.world_start < b.world_end) "
-        "ORDER BY a.character_id, a.id, b.id"
-    ).fetchall()
-    return [dict(row) for row in rows]
 
 
 def eligible_ripples(connection: sqlite3.Connection, thread_id: int, world_time: float) -> list[dict]:

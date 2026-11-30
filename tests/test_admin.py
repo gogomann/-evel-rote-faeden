@@ -815,11 +815,12 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(self.t.shortest(self.db, self.hh, self.erde)[0], 0.0)
 
     def test_consistency_travel_and_death(self):
-        ins = "INSERT INTO character_presence (character_id, location_id, world_start, world_end) VALUES (?, ?, ?, ?)"
-        self.db.execute(ins, (self.tavi, self.hh, 0, 10))
-        self.db.execute(ins, (self.tavi, self.mars, 11, 20))  # 1 Einheit, nötig sind 3
-        self.db.execute("INSERT INTO character_status_history (character_id, world_time, status) VALUES (?, 15, 'tot')",
-                        (self.tavi,))
+        from story_world import zeit
+        zeit.setzen(self.db, "characters", self.tavi, 0, {"location_id": self.hh})
+        zeit.setzen(self.db, "characters", self.tavi, 10, {"location_id": None})
+        zeit.setzen(self.db, "characters", self.tavi, 11, {"location_id": self.mars})  # 1 Einheit, nötig sind 3
+        zeit.setzen(self.db, "characters", self.tavi, 20, {"location_id": None})
+        zeit.setzen(self.db, "characters", self.tavi, 15, {"status": "tot"})
         self.db.execute("INSERT INTO knowledge (character_id, content, since_world_time, source, status) "
                         "VALUES (?, 'x', 18, 'y', 'wahr')", (self.tavi,))
         arts = sorted(i["art"] for i in self.t.check(self.db)["probleme"])

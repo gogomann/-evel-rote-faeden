@@ -86,17 +86,20 @@ class EndeZuEndeTests(unittest.TestCase):
         r("knowledge", reveal=True, visibility="backstage", character_id=cls.tavi, content=f"{CANARY}-Wissen",
           since_world_time=5, source="Funkspruch", status="wahr")
         r("mysteries", reveal=True, description="Wer sendet das Signal?", status="offen", truth=f"{CANARY}-Wahrheit")
-        # Aufenthalte und Lebensstatus schreibt sonst der Archivar
+        # Aufenthalte und Lebensstatus (Zeitachse) schreibt sonst der Archivar
         db = sqlite3.connect(os.path.join(cls.tmp.name, f"{cls.slug}.sqlite3"))
-        ins = "INSERT INTO character_presence (character_id, location_id, world_start, world_end) VALUES (?, ?, ?, ?)"
-        db.execute(ins, (cls.tavi, cls.hh, 0, 10))
-        db.execute(ins, (cls.tavi, cls.mars, 11, 20))            # 1 Einheit, nötig sind 3 (Warpblase)
-        db.execute(ins, (cls.tavi, cls.basis, 20.5, 30))         # geheimer Ort: darf in keinem Befund stehen
-        db.execute(ins, (cls.spion, cls.basis, 0, 40))
-        db.execute("INSERT INTO character_status_history (character_id, world_time, status) VALUES (?, 25, 'tot')",
-                   (cls.tavi,))
-        db.execute("INSERT INTO character_presence (character_id, location_id, world_start, world_end) "
-                   "VALUES (?, ?, 31, 40)", (cls.tavi, cls.erde))  # tot und zu schnell von der geheimen Basis zur Erde
+
+        def stay(cid, place, start, end):
+            ins = "INSERT INTO zeitstaende (tabelle, eintrag_id, ab, feld, wert) VALUES ('characters', ?, ?, 'location_id', ?)"
+            db.execute(ins, (cid, start, json.dumps(place)))
+            db.execute(ins, (cid, end, "null"))
+        stay(cls.tavi, cls.hh, 0, 10)
+        stay(cls.tavi, cls.mars, 11, 20)            # 1 Einheit, nötig sind 3 (Warpblase)
+        stay(cls.tavi, cls.basis, 20.5, 30)         # geheimer Ort: darf in keinem Befund stehen
+        stay(cls.spion, cls.basis, 0, 40)
+        db.execute("INSERT INTO zeitstaende (tabelle, eintrag_id, ab, feld, wert) VALUES ('characters', ?, 25, 'status', ?)",
+                   (cls.tavi, json.dumps("tot")))
+        stay(cls.tavi, cls.erde, 31, 40)  # tot und zu schnell von der geheimen Basis zur Erde
         db.commit()
         db.close()
 

@@ -3,6 +3,15 @@
 Jede Version hat einen Abschnitt `## X.Y.Z – Kurztitel`. Nach einem Update zeigt Evel • Rote Fäden die Abschnitte
 seit der zuletzt genutzten Version als Hinweis an (auch nach manuellem ZIP-Entpacken).
 
+## 0.9.0 – Parallelwelten: abzweigen, experimentieren, Gutes zurückholen
+- Neu: Parallelwelt abzweigen – unter „+ Neue Welt“ (oder auf der Übersicht „⑂ Parallelwelt abzweigen“) entsteht eine Kopie der aktuellen Welt mit allem, was darin ist. Darin darfst du frei experimentieren, auch mit wilden Geschichten und Folgen, die nicht in den Kanon passen. Die Urwelt bleibt unberührt. In der Weltauswahl steht vor Parallelwelten ein ⑂, oben zeigt ein Hinweis, von welcher Welt sie stammt. Tägliche automatische Folgen sind in der Kopie aus.
+- Neu: „In Urwelt übernehmen …“ (im Hinweis oben in der Parallelwelt). Übernommen wird nur, was nach dem Abzweigen neu entstanden ist – und nie automatisch: Alles landet als Vorschlag in der Urwelt, du entscheidest dort.
+  - Bestand nach Regeltabelle zum Anhaken. Standard: Figuren, Orte, Jobs, Firmen, Technik, Familie (Eltern, Kinder, Partner, Geschwister …), Völker, Sprachen, Kalender, Entfernungen, Aussprache. Nicht standardmäßig: andere Beziehungen (Freunde, Rivalen …), Ereignisse, Wissen, Rätsel, Codes, Einschübe, Stränge, Weltregeln, Genres. Deine Auswahl wird an der Parallelwelt gemerkt.
+  - Verweise werden auf die Urwelt umgebogen (z. B. „lebt in“, „Volk“, „Firma“). Gibt es das Ziel dort nicht mehr, fällt der Verweis weg und steht als Hinweis da.
+  - Änderungen an altem Bestand fließen nie zurück: Stirbt eine Figur in der Parallelwelt, lebt sie in der Urwelt weiter.
+  - Schon Übergebenes wird gemerkt und nicht doppelt angeboten (auf Wunsch „erneut anbieten“, z. B. nach einem verworfenen Vorschlag).
+- Neu: Ganze Geschichten übernehmen. Ein Kanon-Prüfer prüft die Geschichte gegen die Urwelt (nur Widersprüche, nicht Stil), der Archivar trägt ihre Figuren, Ereignisse und ihr Wissen als Vorschlag ein. Die Folge landet in der Urwelt mit „wartet auf Freigabe“ – samt Regie, Bewertung und Hörbuch-Datei. Erst mit deiner Freigabe zählt sie zum Kanon: Dann rücken Zeit-Cursor des Strangs, Rätsel und Codes der Urwelt vor. Widerspruchs-Details sind nur ohne Spoilerschutz sichtbar. Läuft im Hintergrund als KI-Lauf der Urwelt („Übernahme“). Ist die KI gar nicht erreichbar, wird nichts halb übernommen – einfach später erneut versuchen.
+
 ## 0.8.6 – Programm-Aufträge in den KI-Läufen, Modellordner neu einlesen
 - Fehler behoben: Fehlte in einer KI-Antwort am Ende die schließende Klammer, brach das Thema mit „kein gültiges JSON“ ab. Die JSON-Reparatur ergänzt fehlende Klammern am Ende jetzt selbst (nicht, wenn die Antwort mitten in einem Text abbricht).
 - Fehler behoben: Legte der Planer den neuen Strang unter „vorbereitung“ ohne Felder an, brach die Folge mit „Operation 3: keine Felder“ ab – auch nach Korrekturrunde. Jetzt ergänzt der Code Titel, Ebene, Status, Zeitpunkt und Genre aus dem Plan selbst (steht im Lauf unter „JSON automatisch repariert“). Die Fehlermeldung nennt außerdem Tabelle, Kurzname und Pflichtfelder, damit auch die Korrekturrunde weiß, was fehlt.

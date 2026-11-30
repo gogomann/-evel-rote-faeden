@@ -98,6 +98,8 @@ def start_scheduler(start_job, interval: int = 30) -> threading.Thread:
                 now = datetime.now()
                 for world in worlds.list_worlds():
                     slug = world["slug"]
+                    if world.get("gesperrt"):  # Tresor: gesperrte Welten laufen nicht
+                        continue
                     try:
                         with worlds.open_world(slug) as conn:
                             if not due(conn, now) or slug in _RUNNING:

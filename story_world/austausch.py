@@ -215,6 +215,9 @@ def export_all(audio: bool = False) -> dict:
     with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
         author = _add_author(zf, "autor/")
         for w in worlds.list_worlds():
+            if w.get("gesperrt"):  # Tresor: gesperrte Welten bleiben draußen
+                metas.append({"slug": w["slug"], "name": w["name"], "uebersprungen": "gesperrt"})
+                continue
             metas.append(_add_world(zf, w["slug"], f"welten/{w['slug']}/", audio, Path(tmp)))
         zf.writestr("manifest.json", _manifest("alles", {"autor": author, "welten": metas}))
     return {"datei": target.name, "groesse": target.stat().st_size, "autor": author, "welten": metas}
@@ -298,7 +301,7 @@ def _unhide_worlds(pid: str) -> int:
 
 
 def _free_slug(slug: str) -> str:
-    if not worlds.path_for(slug).exists():
+    if not worlds.belegt(slug):
         return slug
     return worlds.slugify(f"{slug[:28]}-import-{_stamp()}")
 

@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import sqlite3
 import sys
 import threading
@@ -27,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import austausch, audio, chatgpt, fehlerspeicher, libra, loesungen, lokalki, programme, regie, tts, daily, vorlage, episodes, genres, profiles, llm, textimport, news, timeline, migrations, providers, pruefstand, quality, runs, service, status, stilprofil, stimmen, szenarien, update, vergleich, worlds
+from . import austausch, audio, chatgpt, fehlerspeicher, libra, loesungen, lokalki, parallelwelt, programme, regie, tts, daily, vorlage, episodes, genres, profiles, llm, textimport, news, timeline, migrations, providers, pruefstand, quality, runs, service, status, stilprofil, stimmen, szenarien, tresor, update, vergleich, worlds, zeit
 
 STATIC = Path(__file__).with_name("static")
 FAVICON = STATIC / "favicon"
@@ -207,6 +208,44 @@ def post_world(req, body):
     return {"slug": slug}
 
 
+@route("POST", W + "/abzweigen")
+def post_abzweigen(req, body, slug):
+    """Parallelwelt: Kopie dieser Welt zum Experimentieren (parallelwelt.py)."""
+    return parallelwelt.abzweigen(slug, str(body.get("name") or ""))
+
+
+@route("GET", W + "/parallelwelt")
+def get_parallelwelt(req, body, slug):
+    return parallelwelt.vorschau(slug, req.reveal)
+
+
+@route("POST", W + "/parallelwelt/uebernehmen")
+def post_parallelwelt_uebernehmen(req, body, slug):
+    """Bestand nach Regeltabelle als Vorschlag in die Urwelt; gewählte Geschichten laufen als KI-Auftrag der Urwelt."""
+    result = parallelwelt.uebernehmen(slug, body.get("kategorien"), body.get("geschichten"), bool(body.get("erneut")))
+    stories = result["geschichten"]
+    if stories:
+        def work(job_id):
+            done, failed = [], []
+            for nr, episode_id in enumerate(stories, 1):
+                _job_set(job_id, phase=f"Geschichte {nr} von {len(stories)}")
+                try:
+                    done.append(parallelwelt.geschichte_uebernehmen(slug, episode_id, job_id))
+                except Exception as exc:  # eine gescheiterte Geschichte hält die anderen nicht auf
+                    failed.append(f"#{episode_id}: {exc}")
+            message = (f"{len(done)} Geschichte(n) übernommen – warten unter „Folgen“ auf deine Freigabe"
+                       + (f", {sum(d['widersprueche'] for d in done)} Widerspruch/Widersprüche gemeldet" if done else ""))
+            if failed:
+                message += ". Fehler: " + " · ".join(failed[:3])
+                if not done:
+                    raise RuntimeError(message)
+            return message + "."
+
+        result["job"] = _start_job(result["urwelt"], "Übernahme",
+                                   f"{len(stories)} Geschichte(n) aus der Parallelwelt", work)
+    return result
+
+
 @route("GET", "/api/vorlage/optionen")
 def get_vorlage_options(req, body):
     return {"modi": vorlage.MODI, "genre_modi": vorlage.GENRE_MODI, "genres": [g["name"] for g in genres.PRESETS],
@@ -279,7 +318,9 @@ def get_config(req, body):
     return {
         "entities": {k: {"label": v["label"], "singular": v["singular"], "title": v["title"], "list": v.get("list"),
                          "fields": [{"name": f[0], "label": f[1], "type": f[2], "required": f[3], "secret": f[4]}
-                                    for f in v["fields"]]}
+                                    for f in v["fields"]],
+                         "zeit": zeit.zeitfaehig(k), "zeitfelder": [f[0] for f in zeit.felder(k)],
+                         "existenz": zeit.EXISTENZ_LABEL.get(k)}
                      for k, v in service.ENTITIES.items()},
         "impuls_arten": list(service.IMPULSE_KINDS),
         "ort_rang": {k: service.ort_rang(k) for k in service.ORT_ARTEN},
@@ -565,8 +606,92 @@ def post_row(req, body, slug, table):
 
 @route("GET", W + "/rows/" + T + r"/(?P<row_id>\d+)")
 def get_one(req, body, slug, table, row_id):
+    q = _query(req)
+    at = _weltzeit(q.get("t"))
     with worlds.open_world(slug) as conn:
-        return service.get_row(conn, table, int(row_id), req.reveal)
+        row = service.get_row(conn, table, int(row_id), req.reveal, at)
+        if at is not None and "__zeit" in row:
+            names = [f"{c['kalender']}: {c['text'].split(',')[0].split(':')[0][:60]}"
+                     for c in timeline.format_all(conn, at, req.reveal) if c["text"]]
+            row["__zeit"]["kalender"] = "; ".join(names[:2]) + (f" (+{len(names) - 2} Kalender)" if len(names) > 2 else "")
+        return row
+
+
+def _weltzeit(value) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise HTTPError(400, "Weltzeit muss eine Zahl sein.")
+
+
+# ---- Zeitachse je Eintrag (zeit.py)
+
+ZA = W + r"/zeitachse/" + T + r"/(?P<row_id>\d+)"
+
+
+def _zeit_row(conn, table: str, row_id: int, reveal: bool):
+    if not zeit.zeitfaehig(table):
+        raise HTTPError(400, "Dieser Bereich hat keine Zeitachse.")
+    return service.get_row(conn, table, row_id, reveal)  # prüft Sichtbarkeit
+
+
+@route("GET", ZA)
+def get_zeitachse(req, body, slug, table, row_id):
+    with worlds.open_world(slug) as conn:
+        _zeit_row(conn, table, int(row_id), req.reveal)
+        specs = service._field_map(table)
+        refs = service._ref_names(conn, req.reveal)
+        items = []
+        for c in zeit.staende(conn, table, int(row_id)):
+            if not req.reveal and c["visibility"] != "offen":
+                continue
+            spec = specs.get(c["feld"])
+            value = c["wert"]
+            if spec and spec[4] and not req.reveal:
+                value = "🔒"
+            elif spec and spec[2].startswith("ref:") and value is not None:
+                value = refs.get(spec[2][4:], {}).get(value, f"#{value}")
+            elif c["feld"] == zeit.EXISTENZ:
+                value = (zeit.EXISTENZ_LABEL.get(table) or ("beginnt", "endet"))[0 if value else 1]
+            items.append({"id": c["id"], "ab": c["ab"], "feld": c["feld"],
+                          "label": "Lebensspanne" if c["feld"] == zeit.EXISTENZ else (spec[1] if spec else c["feld"]),
+                          "wert": value, "anlass": c["anlass"], "von": c["created_by"], "visibility": c["visibility"]})
+        return {"staende": items, "lebensspanne": zeit.lebensspanne(zeit.staende(conn, table, int(row_id))),
+                "bereich": zeit.bereich(conn), "existenz": zeit.EXISTENZ_LABEL.get(table)}
+
+
+@route("POST", ZA)
+def post_zeitachse(req, body, slug, table, row_id):
+    felder = body.get("felder") or {}
+    if not isinstance(felder, dict):
+        raise HTTPError(400, "felder muss ein Objekt sein.")
+    with worlds.open_world(slug) as conn:
+        _zeit_row(conn, table, int(row_id), req.reveal)
+        secret = service._secret_fields(table)
+        felder = {k: v for k, v in felder.items() if req.reveal or k not in secret}
+        ids = zeit.setzen(conn, table, int(row_id), body.get("ab"), felder, anlass=body.get("anlass"),
+                          visibility=body.get("visibility") if req.reveal else None)
+        return {"ids": ids}
+
+
+@route("PUT", ZA + "/lebensspanne")
+def put_lebensspanne(req, body, slug, table, row_id):
+    with worlds.open_world(slug) as conn:
+        _zeit_row(conn, table, int(row_id), req.reveal)
+        return zeit.lebensspanne_setzen(conn, table, int(row_id), body.get("ab"), body.get("bis"), body.get("anlass"))
+
+
+@route("DELETE", W + r"/zeitachse/stand/(?P<zid>\d+)")
+def delete_zeitstand(req, body, slug, zid):
+    with worlds.open_world(slug) as conn:
+        row = conn.execute("SELECT tabelle, eintrag_id, visibility FROM zeitstaende WHERE id = ?", (int(zid),)).fetchone()
+        if row is None or (not req.reveal and row["visibility"] != "offen"):
+            raise HTTPError(404, "Zeitstand nicht gefunden.")
+        _zeit_row(conn, row["tabelle"], row["eintrag_id"], req.reveal)
+        zeit.entfernen(conn, int(zid))
+        return {"ok": True}
 
 
 @route("PUT", W + "/rows/" + T + r"/(?P<row_id>\d+)")
@@ -674,6 +799,88 @@ def post_backup(req, body, slug):
         target = migrations.backup(conn, worlds.path_for(slug), "manuell")
         service.audit(conn, "nutzer", "sicherung", detail=target.name)
         return {"datei": str(target)}
+
+
+# ---- Tresor (Passwort je Welt)
+
+def _tresor(fn, *args):
+    try:
+        return fn(*args)
+    except tresor.TresorError as exc:
+        raise HTTPError(400, str(exc))
+
+
+def _keine_auftraege(slug: str) -> None:
+    with JOBS_LOCK:
+        busy = [j for j in JOBS if j.get("welt") == slug and j["status"] == "laeuft"]
+    if busy or tts.is_rendering_any(slug):
+        raise HTTPError(409, "In dieser Welt läuft gerade ein Auftrag – bitte abwarten, dann sperren.")
+
+
+_SERVER = None
+
+
+@route("POST", "/api/beenden")
+def post_beenden(req, body):
+    """Sauber beenden (von „Story World beenden“): erst entsperrte Welten verschlüsseln, dann Server stoppen."""
+    tresor.alle_sperren()
+    if _SERVER is not None:
+        threading.Timer(0.3, _SERVER.shutdown).start()
+    return {"ok": True}
+
+
+@route("GET", "/api/tresor")
+def get_tresor_info(req, body):
+    return {"verfuegbar": tresor.verfuegbar(), "mindestlaenge": tresor.MIN_LEN}
+
+
+@route("POST", "/api/tresor/einrichten")
+def post_tresor_einrichten(req, body):
+    _tresor(tresor.einrichten, lambda msg: print(msg, flush=True))
+    return {"verfuegbar": tresor.verfuegbar()}
+
+
+@route("GET", W + "/tresor")
+def get_tresor(req, body, slug):
+    return tresor.status(slug)
+
+
+@route("POST", W + "/tresor/schuetzen")
+def post_tresor_schuetzen(req, body, slug):
+    return _tresor(tresor.schuetzen, slug, str(body.get("passwort") or ""))
+
+
+@route("POST", W + "/tresor/sperren")
+def post_tresor_sperren(req, body, slug):
+    _keine_auftraege(slug)
+    return _tresor(tresor.sperren, slug)
+
+
+@route("POST", W + "/tresor/entsperren")
+def post_tresor_entsperren(req, body, slug):
+    return _tresor(tresor.entsperren, slug, str(body.get("passwort") or ""))
+
+
+@route("POST", W + "/tresor/passwort")
+def post_tresor_passwort(req, body, slug):
+    return _tresor(tresor.passwort_aendern, slug, str(body.get("alt") or ""), str(body.get("neu") or ""))
+
+
+@route("POST", W + "/tresor/aufheben")
+def post_tresor_aufheben(req, body, slug):
+    _keine_auftraege(slug)
+    return _tresor(tresor.aufheben, slug, str(body.get("passwort") or ""))
+
+
+@route("GET", W + "/steckbrief")
+def get_steckbrief(req, body, slug):
+    return worlds.steckbrief(slug, req.reveal)
+
+
+@route("POST", W + "/name")
+def post_world_name(req, body, slug):
+    return worlds.umbenennen(slug, str(body.get("name") or ""),
+                             None if body.get("beschreibung") is None else str(body["beschreibung"]))
 
 
 @route("POST", W + "/settings")
@@ -909,7 +1116,8 @@ def post_episode_release(req, body, slug, episode_id):
                           regel="Folgen mit schwerem Prüfer-Befund oder deutlicher Stil-Abweichung zählen erst nach "
                                 "deiner Freigabe.", ausgang="mensch",
                           ergebnis={"folge": int(episode_id), "status": "fertig"})
-        return {"ok": True}
+        nachgezogen = parallelwelt.freigabe(conn, int(episode_id))  # aus einer Parallelwelt übernommen?
+        return {"ok": True, "uebernahme": nachgezogen}
 
 
 @route("GET", W + "/news")
@@ -1793,7 +2001,9 @@ class Handler(BaseHTTPRequestHandler):
                 q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
                 server = tts.get_server(probe.group("sid"))
                 voice = q.get("stimme") or ""
-                data = tts.synth(server, (q.get("text") or "Hallo, so klinge ich.")[:300], voice, tts.language_of(server, voice))
+                style = q.get("stil") if q.get("stil") in ((server.get("regie") or {}).get("stile") or []) else None
+                data = tts.synth(server, (q.get("text") or "Hallo, so klinge ich.")[:300], voice, tts.language_of(server, voice),
+                                 tts.mit_tempo(server, {"style": style} if style else None) or None)
                 return self._send(200, data, "audio/wav")
             exp_file = re.match(r"^/api/exporte/(?P<name>[A-Za-z0-9._-]+\.zip)$", path)
             if method == "GET" and exp_file:
@@ -1900,6 +2110,20 @@ def _already_running(port: int) -> bool:
         return False
 
 
+def _beenden_bei_signal() -> None:
+    """„Story World beenden“ schickt SIGTERM: wie Strg+C behandeln, damit der finally-Block (Tresor sperren,
+    Zusatzserver stoppen) läuft."""
+    def handler(signum, frame):
+        raise KeyboardInterrupt
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
+
+
 def serve(port: int = 8765, open_browser: bool = True) -> None:
     url = f"http://127.0.0.1:{port}/"
     if _already_running(port):
@@ -1907,11 +2131,16 @@ def serve(port: int = 8765, open_browser: bool = True) -> None:
         if open_browser:
             webbrowser.open(url)
         return
+    global _SERVER
     try:
-        server = make_server(port)
+        server = _SERVER = make_server(port)
     except OSError as exc:
         sys.exit(f"Port {port} ist belegt ({exc}). Anderen Port wählen: python3 -m story_world ui --port 8800")
     print(f"Story World läuft auf {url}  (Welten: {worlds.worlds_dir()})  – Beenden mit Strg+C")
+    for slug in tresor.offen_ohne_schluessel():
+        print(f"⚠ Welt „{slug}“ hat ein Passwort, liegt aber unverschlüsselt da (Story World wurde nicht sauber beendet). "
+              "Einstellungen → Diese Welt → Passwort eingeben → Sperren.")
+    _beenden_bei_signal()
     daily.start_scheduler(_start_job)
     threading.Thread(target=update.auto_check, daemon=True).start()
     threading.Thread(target=libra.sicherstellen, daemon=True).start()  # mitgelieferter TTS-Server, falls eingerichtet
@@ -1925,5 +2154,6 @@ def serve(port: int = 8765, open_browser: bool = True) -> None:
         print("\nBeendet.")
     finally:
         server.server_close()
+        tresor.alle_sperren()  # Tresor: entsperrte Welten wieder verschlüsseln
         libra._beim_beenden()
         lokalki.alle_stoppen()

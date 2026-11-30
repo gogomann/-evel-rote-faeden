@@ -51,8 +51,9 @@ class FigurenTests(unittest.TestCase):
         a = service.create_row(conn, "characters", {"first_name": "Iva", "last_name": "Morell", "name": "Iva"})
         b = service.create_row(conn, "characters", {"first_name": "Kael", "last_name": "Duur"})
         rid = service.create_row(conn, "character_relations", {
-            "character_id": a, "kind": "mentor", "other_id": b, "reason": "Flugschule", "since_world_time": 10,
-            "ended_world_time": 40, "break_reason": "Verrat"})
+            "character_id": a, "kind": "mentor", "other_id": b, "reason": "Flugschule"})
+        from story_world import zeit
+        zeit.lebensspanne_setzen(conn, "character_relations", rid, 10, 40, "Verrat")
         row = service.get_row(conn, "character_relations", rid)
         self.assertEqual(row["character_id__name"], "Iva Morell")
         self.assertEqual(row["__title"], "Iva Morell ist mentor von Kael Duur")

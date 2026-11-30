@@ -47,18 +47,28 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal
 
 async function loadWorlds(select) {
   const { welten } = await api("/api/worlds");
+  S.worlds = welten;
   const sel = $("#world-select");
-  sel.innerHTML = welten.map((w) => `<option value="${esc(w.slug)}">${esc(w.name)}</option>`).join("");
-  if (!welten.length) { S.world = null; return; }
+  sel.innerHTML = welten.map((w) => `<option value="${esc(w.slug)}">${w.gesperrt ? "🔒 " : w.geschuetzt ? "🔓 " : ""}${w.parallel_von ? "⑂ " : ""}${esc(w.name)}</option>`).join("");
+  if (!welten.length) { S.world = null; showParallelBanner(); return; }
   const wanted = select || load("sw-world");
   S.world = welten.some((w) => w.slug === wanted) ? wanted : welten[0].slug;
   sel.value = S.world;
+  showParallelBanner();
 }
-$("#world-select").addEventListener("change", (e) => { S.world = e.target.value; store("sw-world", S.world); S.place = S.person = null; S.open.clear(); render(); });
+function switchWorld(slug, view = null) {
+  if (!(S.worlds || []).some((w) => w.slug === slug)) { toast("Diese Welt gibt es nicht mehr.", "bad"); return; }
+  S.world = slug; store("sw-world", slug); $("#world-select").value = slug;
+  S.place = S.person = null; S.open.clear();
+  showParallelBanner();
+  if (view) go(view); else render();
+}
+$("#world-select").addEventListener("change", (e) => switchWorld(e.target.value));
 $("#btn-new-world").addEventListener("click", newWorldDialog);
 
-async function newWorldDialog() {
+async function newWorldDialog(preset) {
   const opt = await api("/api/vorlage/optionen").catch(() => null);
+  const current = (S.worlds || []).find((w) => w.slug === S.world);
   const radio = (name, items, first) => Object.entries(items).map(([k, l]) => `<label class="row small" style="gap:6px;text-transform:none;letter-spacing:0;font-weight:400">
     <input type="radio" name="${name}" value="${k}" ${k === first ? "checked" : ""} style="width:auto"> ${esc(l)}</label>`).join("");
   modal(`<h2>Neue Welt</h2>
@@ -66,7 +76,11 @@ async function newWorldDialog() {
     <div class="field"><label>Name</label><input id="nw-name" placeholder="z. B. Hauptwelt – bei einer Vorlage sonst ihr Titel"></div>
     <div class="field"><label>Grundidee / Beschreibung (optional)</label><textarea id="nw-desc" rows="2"></textarea></div>
     <div class="field"><label>Womit beginnen?</label>
-      ${radio("nw-art", { leer: "Leer", beispiel: "Beispielbestand aus WELT_REGELN.md (Menschen, Aureas, Weltregeln)", vorlage: "Aus einem Buch oder einer Geschichte (Datei)" }, "beispiel")}</div>
+      ${radio("nw-art", { leer: "Leer", beispiel: "Beispielbestand aus WELT_REGELN.md (Menschen, Aureas, Weltregeln)", vorlage: "Aus einem Buch oder einer Geschichte (Datei)",
+        ...(current ? { parallel: `⑂ Parallelwelt: Kopie von „${current.name}“ zum Experimentieren` } : {}) }, preset === "parallel" && current ? "parallel" : "beispiel")}</div>
+    <div id="nw-parallel" class="note small hidden">Kopiert die Welt „${esc(current ? current.name : "")}“ mit allem, was darin ist. In der Kopie darfst du
+      frei experimentieren – die Urwelt bleibt unberührt. Was gut wird, holst du später mit „In Urwelt übernehmen“ zurück: als Vorschlag,
+      du entscheidest dort. Tägliche automatische Folgen sind in der Kopie aus.</div>
     <div id="nw-vorlage" class="stack hidden" style="border-left:3px solid var(--accent);padding-left:12px">
       <div class="field"><label>Datei</label><input type="file" id="nw-file" accept="${opt ? opt.formate.join(",") : ""}">
         <div class="small muted">${opt ? opt.formate.join(" ") : ""} – PDF nur mit installiertem „pdftotext“.</div></div>
@@ -92,6 +106,10 @@ async function newWorldDialog() {
     fortsetzung: "Die Welt ist gesetzt: Neue Folgen setzen nach dem Ende des Buchs an, die Welt wird nur erweitert, wo es nötig ist." };
   const sync = () => {
     $("#nw-vorlage").classList.toggle("hidden", val("nw-art") !== "vorlage");
+    $("#nw-parallel").classList.toggle("hidden", val("nw-art") !== "parallel");
+    $("#nw-desc").closest(".field").classList.toggle("hidden", val("nw-art") === "parallel");
+    $("#nw-name").placeholder = val("nw-art") === "parallel" ? `sonst „${current ? current.name : ""} – Parallelwelt“`
+      : "z. B. Hauptwelt – bei einer Vorlage sonst ihr Titel";
     if ($("#nw-modus-info")) $("#nw-modus-info").textContent = info[val("nw-modus")] || "";
     $("#nw-autor").classList.toggle("hidden", val("nw-wer") !== "fremd");
   };
@@ -101,6 +119,15 @@ async function newWorldDialog() {
   $("#nw-ok").onclick = () => guard(async () => {
     const art = val("nw-art");
     let r;
+    if (art === "parallel") {
+      $("#nw-ok").disabled = true; $("#nw-ok").textContent = "Kopiere …";
+      try { r = await api(W("/abzweigen"), { method: "POST", body: { name: $("#nw-name").value } }); }
+      finally { $("#nw-ok").disabled = false; $("#nw-ok").textContent = "Anlegen"; }
+      closeModal(); store("sw-world", r.slug); await loadWorlds(r.slug);
+      toast(`Parallelwelt „${r.name}“ angelegt – experimentiere frei. Gutes holst du mit „In Urwelt übernehmen“ zurück.`, "ok");
+      go("uebersicht");
+      return;
+    }
     if (art === "vorlage") {
       const f = $("#nw-file").files[0];
       if (!f) throw new Error("Bitte eine Datei wählen.");
@@ -119,6 +146,82 @@ async function newWorldDialog() {
     if (r.job) { toast(`Welt angelegt – die KI liest die Vorlage ein (${r.teile} Abschnitt${r.teile === 1 ? "" : "e"}).`, "ok"); pollJobs(); }
     else toast("Welt angelegt.", "ok");
     go("uebersicht");
+  });
+}
+
+// ------------------------------------------------------------ Parallelwelten (Kopie zum Experimentieren)
+
+function showParallelBanner() {
+  const box = $("#parallel-banner");
+  const w = (S.worlds || []).find((x) => x.slug === S.world);
+  const p = w && w.parallel_von;
+  if (!p) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="banner parallel"><span>⑂ <b>Parallelwelt</b> von „${esc(p.name)}“${p.am ? ` · abgezweigt ${esc(p.am)}` : ""} –
+      hier darfst du frei experimentieren, die Urwelt bleibt unberührt.</span>
+    <span class="row"><button class="primary" id="pw-take">In Urwelt übernehmen …</button><button class="ghost" id="pw-ur">Zur Urwelt</button></span></div>`;
+  box.classList.remove("hidden");
+  $("#pw-take").onclick = () => guard(uebernahmeDialog);
+  $("#pw-ur").onclick = () => switchWorld(p.slug);
+}
+
+function uebernahmeInfo(u) {
+  return `<div class="small" style="margin:6px 0">⑂ Aus der Parallelwelt <b>„${esc(u.von_name || u.von)}“</b> (dort Folge ${esc(u.nr)}).
+    ${u.vorschlag ? `Ihre Kanon-Einträge warten als <a href="#" id="rd-prop">Vorschlag #${esc(u.vorschlag)}</a>.` : "Der Archivar hat keine Kanon-Einträge vorgeschlagen."}
+    ${u.widersprueche ? `${u.widersprueche.length ? `<ul>${u.widersprueche.map((w) => `<li>${esc(w.schwere)}: ${esc(w.beschreibung)}${w.loesung ? ` – <i>${esc(w.loesung)}</i>` : ""}</li>`).join("")}</ul>` : " Keine Widersprüche gefunden."}`
+      : u.widersprueche_anzahl ? ` ${u.widersprueche_anzahl} Widerspruch/Widersprüche – Details mit „Spoilerschutz aus“.` : ""}</div>`;
+}
+
+const PW_LABEL = 'class="row small" style="gap:6px;text-transform:none;letter-spacing:0;font-weight:400;align-items:flex-start"';
+async function uebernahmeDialog() {
+  const v = await api(W("/parallelwelt"));
+  const kat = (k) => `<label ${PW_LABEL}><input type="checkbox" data-kat="${esc(k.id)}" ${k.gewaehlt ? "checked" : ""} style="width:auto">
+    <span>${esc(k.label)} <span class="muted">· ${k.neu} neu${k.schon ? `, ${k.schon} schon übergeben` : ""}${k.beispiele.length
+      ? ` – ${k.beispiele.map(esc).join(", ")}${k.neu > k.beispiele.length ? " …" : ""}` : ""}</span></span></label>`;
+  const best = v.kategorien.filter((k) => k.gruppe === "bestand"), rest = v.kategorien.filter((k) => k.gruppe !== "bestand");
+  const stories = v.geschichten;
+  const again = v.kategorien.some((k) => k.schon) || stories.some((g) => g.uebergeben);
+  modal(`<h2>In Urwelt „${esc(v.von_name)}“ übernehmen</h2>
+    ${v.urwelt_da ? "" : `<div class="banner warn"><span>Die Urwelt „${esc(v.von_name)}“ gibt es nicht mehr – übernehmen geht nicht.</span></div>`}
+    <p class="small muted">Übernommen wird nur, was hier nach dem Abzweigen${v.am ? ` (${esc(v.am)})` : ""} neu entstanden ist. Alles landet als
+      <b>Vorschlag</b> in der Urwelt – du entscheidest dort. Änderungen an altem Bestand (z. B. eine Figur stirbt hier) fließen nie zurück.</p>
+    <h3>Bestand</h3><div class="stack">${best.map(kat).join("")}</div>
+    <details style="margin-top:8px"><summary class="small">Geschehen und weitere Bereiche (normalerweise nicht)</summary>
+      <div class="stack" style="margin-top:6px">${rest.map(kat).join("")}</div></details>
+    <h3 style="margin-top:16px">Geschichten</h3>
+    ${stories.length ? `<div class="stack">${stories.map((g) => `<label ${PW_LABEL}>
+        <input type="checkbox" data-story="${g.id}" data-done="${g.uebergeben ? 1 : 0}" ${g.uebergeben ? "disabled" : ""} style="width:auto">
+        <span>${esc(g.titel || `Folge ${g.nr}`)} <span class="muted">· ${g.form === "geschichte" ? "eigenständige Geschichte" : `Folge ${g.nr}`}
+          · ${(g.woerter || 0).toLocaleString("de-DE")} Wörter${g.status === "freigabe" ? " · wartet hier noch auf Freigabe" : ""}${g.uebergeben ? " · schon übernommen" : ""}</span></span></label>`).join("")}</div>
+      <p class="small muted">Gewählte Geschichten prüft der Kanon-Prüfer gegen die Urwelt, der Archivar trägt ihre Einträge als Vorschlag ein.
+        Die Folge wartet dort auf deine Freigabe – erst dann rücken Zeit, Rätsel und Codes der Urwelt vor. Läuft im Hintergrund.</p>`
+      : '<p class="small muted">Noch keine neuen Geschichten in dieser Parallelwelt.</p>'}
+    ${again ? `<label ${PW_LABEL} style="margin-top:8px"><input type="checkbox" id="pw-erneut" style="width:auto">
+      Schon Übergebenes erneut anbieten (z. B. wenn du den Vorschlag in der Urwelt verworfen hast)</label>` : ""}
+    <div class="row spread" style="margin-top:14px"><button class="ghost" data-close="1">Abbrechen</button>
+      <button class="primary" id="pw-go" ${v.urwelt_da ? "" : "disabled"}>Übernehmen</button></div>`);
+  if ($("#pw-erneut")) $("#pw-erneut").onchange = () => document.querySelectorAll("#modal-box [data-story]").forEach((c) => {
+    if (c.dataset.done === "1") c.disabled = !$("#pw-erneut").checked; });
+  $("#pw-go").onclick = () => guard(async () => {
+    const kategorien = [...document.querySelectorAll("#modal-box [data-kat]:checked")].map((c) => c.dataset.kat);
+    const geschichten = [...document.querySelectorAll("#modal-box [data-story]:checked")].map((c) => Number(c.dataset.story));
+    const erneut = !!($("#pw-erneut") && $("#pw-erneut").checked);
+    $("#pw-go").disabled = true; $("#pw-go").textContent = "Übergebe …";
+    let r;
+    try { r = await api(W("/parallelwelt/uebernehmen"), { method: "POST", body: { kategorien, geschichten, erneut } }); }
+    finally { if ($("#pw-go")) { $("#pw-go").disabled = false; $("#pw-go").textContent = "Übernehmen"; } }
+    const parts = [];
+    if (r.vorschlag) parts.push(`<li>Vorschlag #${r.vorschlag} in „${esc(r.urwelt_name)}“: ${esc(r.inhalt)}</li>`);
+    else if (kategorien.length) parts.push("<li>Kein neuer Bestand zu übernehmen.</li>");
+    if (r.geschichten.length) parts.push(`<li>${r.geschichten.length} Geschichte(n) werden gegen die Urwelt geprüft und eingetragen:
+      ${r.geschichten_titel.map(esc).join(", ")} – Fortschritt oben rechts, danach unter „Folgen“ der Urwelt.</li>`);
+    if (r.schon_uebergeben.length) parts.push(`<li>Schon übernommen, übersprungen: ${r.schon_uebergeben.map(esc).join(", ")}</li>`);
+    modal(`<h2>An „${esc(r.urwelt_name)}“ übergeben</h2><ul>${parts.join("") || "<li>Nichts ausgewählt.</li>"}</ul>
+      ${r.hinweise.length ? `<details><summary class="small">${r.hinweise.length} Hinweis(e)</summary>
+        <ul class="small">${r.hinweise.map((h) => `<li>${esc(h)}</li>`).join("")}</ul></details>` : ""}
+      <div class="row spread" style="margin-top:12px"><button class="ghost" data-close="1">Hier bleiben</button>
+        <button class="primary" id="pw-ur2">Zur Urwelt (Vorschläge)</button></div>`);
+    $("#pw-ur2").onclick = () => { closeModal(); switchWorld(r.urwelt, "vorschlaege"); };
+    if (r.job) pollJobs();
   });
 }
 
@@ -184,8 +287,88 @@ async function render() {
       <button class="primary" data-newworld="1">+ Neue Welt anlegen</button></div>`;
     return;
   }
+  if (worldLocked() && !["projekt", "mensch", "stil"].includes(S.view)) { lockedView(el); return; }
   await guard(() => VIEWS[S.view](el));
-  if (S.world) guard(updateBadges);
+  if (S.world && !worldLocked()) guard(updateBadges);
+}
+
+// ------------------------------------------------------------ Tresor (Passwort je Welt)
+
+const worldLocked = () => !!((S.worlds || []).find((w) => w.slug === S.world) || {}).gesperrt;
+
+function lockedView(el) {
+  const w = (S.worlds || []).find((x) => x.slug === S.world) || {};
+  el.innerHTML = `<div class="card stack" style="max-width:520px"><h2 style="margin:0">🔒 ${esc(w.name || S.world)}</h2>
+    <p class="small muted">Diese Welt ist verschlüsselt – Datenbank, Hörbücher und Sicherungen. Mit dem Passwort wird sie entsperrt,
+      solange Story World läuft; beim Beenden sperrt sie sich wieder.</p>
+    <div class="row" style="flex-wrap:nowrap"><input type="password" id="t-unlock" autocomplete="current-password" placeholder="Passwort">
+      <button class="primary" id="t-unlock-go">Entsperren</button></div>
+    <div class="small muted" id="t-unlock-msg"></div></div>`;
+  const go = () => guard(async () => {
+    $("#t-unlock-go").disabled = true; $("#t-unlock-msg").textContent = "entschlüssele …";
+    try {
+      const r = await api(W("/tresor/entsperren"), { method: "POST", body: { passwort: $("#t-unlock").value } });
+      await loadWorlds(S.world);
+      toast(r.beschaedigt && r.beschaedigt.length ? `Entsperrt – ${r.beschaedigt.length} Datei(en) beschädigt: ${r.beschaedigt.join(", ")}` : "Entsperrt.",
+        r.beschaedigt && r.beschaedigt.length ? "bad" : "ok");
+      render();
+    } finally { if ($("#t-unlock-go")) { $("#t-unlock-go").disabled = false; $("#t-unlock-msg").textContent = ""; } }
+  });
+  $("#t-unlock-go").onclick = go;
+  $("#t-unlock").onkeydown = (e) => { if (e.key === "Enter") go(); };
+  $("#t-unlock").focus();
+}
+
+function tresorCard(t, info) {
+  const pw = (id, ph, ac = "new-password") => `<input type="password" id="${id}" autocomplete="${ac}" placeholder="${esc(ph)}" style="max-width:220px">`;
+  const head = `<h3 style="margin:0">🔐 Passwort &amp; Verschlüsselung</h3>`;
+  if (t.zustand === "ungeschuetzt") {
+    if (!t.verfuegbar) return `<div class="card stack">${head}
+      <p class="small muted">Verschlüsselt Datenbank, Hörbücher und Sicherungen dieser Welt mit AES-256. Dafür wird einmalig das
+        Python-Paket „cryptography“ (ca. 5 MB, von pypi.org) in den App-Ordner (<code>zusatz/py</code>) geladen.</p>
+      <div class="row"><button class="ki" id="t-setup">Verschlüsselung einrichten</button><span class="small muted" id="t-setup-msg"></span></div></div>`;
+    return `<div class="card stack">${head}
+      <p class="small muted">Datenbank, Hörbücher und Sicherungen werden mit AES-256 verschlüsselt. Entsperrt bleibt die Welt, solange
+        Story World läuft; beim Beenden (oder mit „Jetzt sperren“) wird sie wieder verschlüsselt. Der Name bleibt in der Weltenliste sichtbar.</p>
+      <div class="row">${pw("t-new1", `Passwort (mind. ${info.mindestlaenge} Zeichen)`)}${pw("t-new2", "wiederholen")}</div>
+      <label class="row small" style="margin:0;gap:6px;text-transform:none;letter-spacing:0"><input type="checkbox" id="t-ok" style="width:auto">
+        Mir ist klar: Ohne Passwort ist die Welt verloren – es gibt keine Wiederherstellung.</label>
+      <div class="row"><button class="primary" id="t-set">Passwort vergeben</button></div></div>`;
+  }
+  const open = t.zustand === "entsperrt";
+  const state = open ? '<span class="chip st-offen">🔓 entsperrt – wird beim Beenden gesperrt</span>'
+    : '<span class="chip st-fehler">⚠ liegt unverschlüsselt da – Story World wurde nicht sauber beendet</span>';
+  return `<div class="card stack">${head}<div class="row">${state}<span class="small muted">Passwort seit ${esc(t.seit || "–")}${t.gesperrt_am ? ` · zuletzt gesperrt ${esc(t.gesperrt_am)}` : ""}</span></div>
+    ${open ? `<div class="row"><button class="primary" id="t-lock">Jetzt sperren</button>
+        <span class="small muted">${t.klartext_dateien} Dateien werden verschlüsselt, danach ist die Welt bis zur Passworteingabe zu.</span></div>`
+      : `<div class="row" style="flex-wrap:nowrap">${pw("t-relock", "Passwort", "current-password")}<button class="primary" id="t-relock-go">Passwort eingeben &amp; sperren</button></div>`}
+    <details class="expert"><summary class="muted">Passwort ändern oder entfernen</summary><div class="stack" style="margin-top:8px">
+      <div class="row">${pw("t-old", "altes Passwort", "current-password")}${pw("t-chg1", "neues Passwort")}${pw("t-chg2", "neues wiederholen")}
+        <button class="ghost" id="t-chg">Ändern</button></div>
+      <div class="row">${pw("t-rm", "Passwort", "current-password")}<button class="ghost" id="t-rm-go">Passwort entfernen (entschlüsseln)</button></div>
+      <p class="small muted">Entfernen entschlüsselt alles dauerhaft; die alte Tresor-Datei wandert nach <code>welten/_old/tresor</code>.</p></div></details></div>`;
+}
+
+function tresorBind(el) {
+  const post = (path, body) => api(W(path), { method: "POST", body });
+  const done = async (msg) => { await loadWorlds(S.world); toast(msg, "ok"); render(); };
+  const on = (id, fn) => { const b = $("#" + id, el); if (b) b.onclick = () => guard(async () => { b.disabled = true; try { await fn(); } finally { b.disabled = false; } }); };
+  on("t-setup", async () => { $("#t-setup-msg").textContent = "lade und installiere …"; await api("/api/tresor/einrichten", { method: "POST", body: {} }); await done("Verschlüsselung eingerichtet."); });
+  on("t-set", async () => {
+    if ($("#t-new1").value !== $("#t-new2").value) throw new Error("Die Passwörter stimmen nicht überein.");
+    if (!$("#t-ok").checked) throw new Error("Bitte bestätigen, dass ein vergessenes Passwort die Welt unbrauchbar macht.");
+    await post("/tresor/schuetzen", { passwort: $("#t-new1").value }); await done("Passwort vergeben – die Welt wird beim Beenden verschlüsselt.");
+  });
+  on("t-lock", async () => { await post("/tresor/sperren", {}); await done("Welt gesperrt und verschlüsselt."); });
+  on("t-relock-go", async () => { await post("/tresor/entsperren", { passwort: $("#t-relock").value }); await post("/tresor/sperren", {}); await done("Welt gesperrt und verschlüsselt."); });
+  on("t-chg", async () => {
+    if ($("#t-chg1").value !== $("#t-chg2").value) throw new Error("Die neuen Passwörter stimmen nicht überein.");
+    await post("/tresor/passwort", { alt: $("#t-old").value, neu: $("#t-chg1").value }); await done("Passwort geändert.");
+  });
+  on("t-rm-go", async () => {
+    if (!confirm("Passwort entfernen? Die Welt liegt danach dauerhaft unverschlüsselt auf der Platte.")) return;
+    await post("/tresor/aufheben", { passwort: $("#t-rm").value }); await done("Passwort entfernt.");
+  });
 }
 async function updateBadges() {
   const o = await api(W("/overview"));
@@ -219,7 +402,8 @@ VIEWS.uebersicht = async (el) => {
   el.innerHTML = `
   ${o.ki_eingerichtet ? "" : `<div class="banner"><span><b>Noch keine KI eingerichtet.</b> Pflegen geht schon – damit die KI Impulse einarbeitet und Lücken füllt, richte einen Anbieter ein (dauert zwei Minuten).</span>
     <button class="primary" data-setup="1">Jetzt einrichten</button></div>`}
-  <div class="row spread"><h2>${esc(o.meta.name || S.world)}</h2><span class="muted">${esc(o.meta.beschreibung || "")}</span></div>
+  <div class="row spread"><h2>${esc(o.meta.name || S.world)}</h2><span class="row"><span class="muted">${esc(o.meta.beschreibung || "")}</span>
+    <button class="ghost" id="ov-fork" title="Kopie dieser Welt zum Experimentieren – die Welt selbst bleibt unberührt">⑂ Parallelwelt abzweigen</button></span></div>
   ${vorlageCard(o)}
   <div class="grid">
     <div class="card"><h3>Neuer Impuls</h3>
@@ -244,6 +428,7 @@ VIEWS.uebersicht = async (el) => {
     `<tr><td>${esc(t.world_time)}</td><td>${esc(t.title)}</td><td>${esc(t.location_id__name || "")}</td></tr>`).join("")}</table>`
     : '<div class="muted">Noch keine wichtigen Termine. Markiere Ereignisse als „Wichtiger Termin“.</div>'}</div>`;
   el.querySelectorAll("[data-go]").forEach((c) => (c.onclick = () => go(c.dataset.go)));
+  if ($("#ov-fork")) $("#ov-fork").onclick = () => newWorldDialog("parallel");
   if ($("#vl-analyse")) $("#vl-analyse").onclick = () => guard(async () => {
     await api(W("/vorlage/analyse"), { method: "POST", body: {} }); toast("Die KI wertet die Vorlage aus …"); pollJobs();
   });
@@ -581,6 +766,7 @@ async function episodeReader(el, id) {
       <span class="small muted">${f.minuten} min · ${esc(TYP_LABEL[f.type] || f.type)}${f.genre ? ` · ${esc(f.genre)}` : ""}${f.age_rating ? ` · ${esc(f.age_rating)}` : ""} · Strang: ${esc(f.strang || "—")} · ${speakers.length} Stimmen</span></div>
     ${f.status === "freigabe" ? `<div class="banner"><span><b>${f.metrics && f.metrics.freigabe_gruende ? "Die Folge wartet auf dich:" : "Der Prüfer hat schwere Probleme gefunden."}</b>
       ${f.metrics && f.metrics.freigabe_gruende ? `<ul class="small">${f.metrics.freigabe_gruende.map((g) => `<li>${esc(g)}</li>`).join("")}</ul>` : ""}
+      ${f.metrics && f.metrics.uebernahme ? uebernahmeInfo(f.metrics.uebernahme) : ""}
       Die Folge zählt erst nach deiner Freigabe für die Fortsetzung. Details im KI-Lauf (mit Backstage) und unten im Stil-Abgleich.</span>
       <button class="primary" id="rd-release">Freigeben</button></div>` : ""}
     ${warnCount(f.metrics) ? `<div class="banner warn"><span><b>⚠ ${warnCount(f.metrics)} Warnung${warnCount(f.metrics) === 1 ? "" : "en"} zu
@@ -606,8 +792,13 @@ async function episodeReader(el, id) {
       <pre class="live">${esc(JSON.stringify({ plan: f.plan, pruefung: f.check_report }, null, 1))}</pre></details>` : ""}
     ${f.run_id ? `<button class="ghost" id="rd-run">Entstehung ansehen (KI-Lauf)</button>` : ""}</div>`;
   $("#ep-back").onclick = () => { stopReading(); S.episodeId = null; render(); };
+  if ($("#rd-prop")) $("#rd-prop").onclick = (e) => { e.preventDefault(); go("vorschlaege"); };
   if ($("#rd-release")) $("#rd-release").onclick = () => guard(async () => {
-    await api(W(`/episodes/${id}/freigeben`), { method: "POST", body: {} }); toast("Freigegeben.", "ok"); render();
+    const r = await api(W(`/episodes/${id}/freigeben`), { method: "POST", body: {} });
+    const u = r.uebernahme;
+    toast(u ? `Freigegeben – zählt jetzt zum Kanon${u.strang ? ", Strang-Zeit nachgezogen" : ""}${u.raetsel ? `, ${u.raetsel} Rätsel weiter` : ""}${u.codes ? `, ${u.codes} Codes` : ""}.`
+      : "Freigegeben.", "ok");
+    render();
   });
   $("#rd-audio").onclick = () => guard(async () => {
     await api(W(`/episodes/${id}/audio`), { method: "POST", body: {} }); toast("Hörbuch wird erzeugt – Fortschritt oben rechts."); pollJobs();
@@ -1801,7 +1992,7 @@ async function personView(main, id) {
     ${f.description ? `<p class="desc">${esc(f.description)}</p>` : ""}
     <div class="stack" style="margin-top:14px">
     ${sec("Jobs & Laufbahn", d.jobs, ["Von", "Bis", "Tätigkeit", "Bei", "Ort", "Aufgaben & Entwicklung"],
-      (r) => [val(r.from_world_time), r.to_world_time == null ? '<span class="chip st-fertig">aktuell</span>' : val(r.to_world_time), `<b>${esc(r.title)}</b>`,
+      (r) => [val(r.von), r.bis == null ? '<span class="chip st-fertig">aktuell</span>' : val(r.bis), `<b>${esc(r.title)}</b>`,
         val(r.organization_id__name), val(r.location_id__name), `<span class="small">${val(r.description)}</span>`],
       (r) => `jobs:${r.id}`, "", "Noch keine Jobs – über „+ Job“ die Laufbahn anlegen, um die Figur zu entwickeln.")}
     ${rel(d.familie, "Familie", "Noch keine Familie eingetragen.")}
@@ -1824,7 +2015,6 @@ function listCell(table, f, r) {
   const v = r[f.name];
   if (table === "characters" && f.name === "first_name" && !r.first_name && !r.last_name) return `<span class="muted">${esc(r.name)}</span>`;
   if (f.type.startsWith("ref:")) return val(r[f.name + "__name"]);
-  if (table === "character_relations" && f.name === "ended_world_time" && v != null) return `<span class="chip st-fehler">gebrochen ${esc(v)}</span>`;
   if (f.type.startsWith("select:")) return esc((OPT_LABEL[`${table}.${f.name}`] || {})[v] || v || "");
   if (f.type === "bool") return v ? "ja" : "";
   return short(v);
@@ -1841,7 +2031,7 @@ VIEWS.welt = async (el) => {
     + (k === "locations" && S.entity === "locations" ? placeTree(data.rows) : "")).join("");
   const cols = (cfg.list || []).map(([n, h]) => [cfg.fields.find((f) => f.name === n), h]).filter(([f]) => f);
   const rows = data.rows.map((r) => `<tr class="click" data-id="${r.id}">${cols.length ? cols.map(([f]) => `<td>${listCell(S.entity, f, r)}</td>`).join("")
-      : `<td>${esc(r.__title)}</td>`}<td>${who(r.created_by)}
+      : `<td>${esc(r.__title)}</td>`}${cfg.zeit ? `<td class="small">${zeitZelle(r.__zeit)}</td>` : ""}<td>${who(r.created_by)}
       ${r.visibility === "backstage" ? '<span class="chip backstage">backstage</span>' : ""}</td>
       <td>${r.__missing.length ? `<span class="chip gap">${r.__missing.length} Lücke(n)</span>` : '<span class="chip st-fertig">vollständig</span>'}</td></tr>`).join("");
   el.innerHTML = `<div class="split"><div><input id="w-search" placeholder="Suchen in allen Bereichen …" style="margin-bottom:10px">
@@ -1864,7 +2054,7 @@ VIEWS.welt = async (el) => {
       ${S.entity === "snippets" ? '<button class="ki" id="w-snip">KI: Sammelsurium auffüllen</button>' : '<button class="ki" id="w-fill">KI: Lücken füllen</button>'}<button class="primary" id="w-new">+ ${esc(cfg.singular)}</button></div></div>
       ${S.entity === "locations" ? '<div class="small muted">Links im Baum einen Ort wählen, um alles zu sehen, was dazugehört.</div>' : ""}
       ${data.hidden ? `<div class="small locked">+ ${data.hidden} Einträge im Backstage verborgen</div>` : ""}
-      ${data.rows.length ? `<table class="liste"><tr>${cols.length ? cols.map(([, h]) => `<th>${esc(h)}</th>`).join("") : "<th>Name</th>"}<th>Herkunft</th><th>Steckbrief</th></tr>${rows}</table>` : '<div class="empty">Noch keine Einträge.</div>'}`;
+      ${data.rows.length ? `<table class="liste"><tr>${cols.length ? cols.map(([, h]) => `<th>${esc(h)}</th>`).join("") : "<th>Name</th>"}${cfg.zeit ? "<th>Zeit</th>" : ""}<th>Herkunft</th><th>Steckbrief</th></tr>${rows}</table>` : '<div class="empty">Noch keine Einträge.</div>'}`;
     main.querySelectorAll("tr[data-id]").forEach((tr) => (tr.onclick = () => {
       const id = Number(tr.dataset.id);
       if (S.entity === "locations" || S.entity === "characters") openItem(S.entity, id); else editDialog(S.entity, id);
@@ -1906,14 +2096,28 @@ async function refOptions(table, current) {
     .map(([r, l]) => `<option value="${r.id}" ${r.id === current ? "selected" : ""}>${esc(l)}</option>`).join("");
 }
 
-async function editDialog(table, id, defaults = {}) {
+function zeitZelle(z) {
+  if (!z) return "";
+  const life = z.ab != null || z.bis != null ? `${z.ab != null ? esc(numTxt(z.ab)) : "…"}–${z.bis != null ? esc(numTxt(z.bis)) : "…"}` : "";
+  return `${life}${z.bis != null ? ' <span class="chip st-fehler">endet</span>' : ""}${z.anzahl ? ` <span class="chip" title="Veränderungen über die Zeit">⏱ ${z.anzahl}</span>` : ""}`;
+}
+
+async function editDialog(table, id, defaults = {}, t = null) {
   const cfg = S.cfg.entities[table];
-  const row = id ? await api(W(`/rows/${table}/${id}`)) : { ...defaults };
-  const missing = new Set(row.__missing || []);
+  const zeitAn = !!(cfg.zeit && id);
+  const row = id ? await api(W(`/rows/${table}/${id}${zeitAn && t != null ? `?t=${encodeURIComponent(t)}` : ""}`)) : { ...defaults };
+  const za = zeitAn ? await api(W(`/zeitachse/${table}/${id}`)) : null;
+  const zinfo = row.__zeit || {};
+  const geaendert = zinfo.geaendert || {};
+  const missing = new Set(t == null ? row.__missing || [] : []);
   const parts = [];
   for (const f of cfg.fields) {
     if (f.secret && !S.reveal) {
       parts.push(`<div class="field secret"><label>${esc(f.label)}</label><div class="locked small">${row[f.name + "__hidden"] ? "🔒 gesetzt – nur im Backstage-Modus sichtbar" : "🔒 nur im Backstage-Modus bearbeitbar"}</div></div>`);
+      continue;
+    }
+    if (t != null && !(cfg.zeitfelder || []).includes(f.name)) {  // feste Felder (z. B. Figur der Beziehung) nur anzeigen
+      parts.push(`<div class="field"><label>${esc(f.label)}</label><div class="small">${f.type.startsWith("ref:") ? val(row[f.name + "__name"]) : short(row[f.name])}</div></div>`);
       continue;
     }
     const v = row[f.name];
@@ -1926,29 +2130,43 @@ async function editDialog(table, id, defaults = {}) {
     }
     else if (f.type.startsWith("ref:")) input = `<select name="${f.name}">${await refOptions(f.type.slice(4), v)}</select>`;
     else input = `<input name="${f.name}" type="${f.type === "number" ? "number" : "text"}" step="any" value="${esc(v)}">`;
-    parts.push(`<div class="field ${f.secret ? "secret" : ""} ${missing.has(f.name) ? "gap" : ""}"><label>${esc(f.label)}${f.required ? " *" : ""}</label>${input}</div>`);
+    const seit = geaendert[f.name] != null ? ` <span class="chip" title="Wert gilt ab dieser Weltzeit (Zeitstand)">⏱ ab ${esc(numTxt(geaendert[f.name]))}</span>` : "";
+    parts.push(`<div class="field ${f.secret ? "secret" : ""} ${missing.has(f.name) ? "gap" : ""}"><label>${esc(f.label)}${f.required ? " *" : ""}${seit}</label>${input}</div>`);
   }
   if (table === "character_relations") parts.unshift('<div class="note rel-satz" id="rel-satz"></div>');
-  if (S.reveal) parts.push(`<div class="field"><label>Sichtbarkeit</label><select name="visibility"><option value="offen">offen</option>
+  if (S.reveal && t == null) parts.push(`<div class="field"><label>Sichtbarkeit</label><select name="visibility"><option value="offen">offen</option>
     <option value="backstage" ${row.visibility === "backstage" ? "selected" : ""}>backstage</option></select></div>`);
+  if (t != null) parts.push(`<div class="field" style="grid-column:1/-1"><label>Anlass der Veränderung (optional)</label>
+    <input id="za-anlass" placeholder="z. B. wird gebissen, Umbau, Umzug, Hochzeit"></div>`);
+  const stand = t == null ? "" : `<div class="note" style="margin-bottom:8px">⏱ Stand bei <b>Weltzeit ${esc(numTxt(t))}</b>${zinfo.kalender ? ` · ${esc(zinfo.kalender)}` : ""}.
+      Speichern legt fest, was <b>ab diesem Zeitpunkt</b> anders ist – der Grundstand bleibt.
+      ${zinfo.existiert === false ? '<div class="err small">Zu diesem Zeitpunkt gibt es den Eintrag (noch / nicht mehr).</div>' : ""}</div>`;
   modal(`<div class="row spread"><h2>${id ? esc(row.__title) : "Neu: " + esc(cfg.singular)}</h2>${id ? who(row.created_by) : ""}</div>
-    <form class="form" id="ed">${parts.join("")}</form>
+    ${stand}<form class="form" id="ed">${parts.join("")}</form>${za ? zeitachseHtml(table, za, t, cfg) : ""}
     <div class="row spread"><div class="row">${id ? `<button class="danger" id="ed-del">Löschen</button>` : ""}
       ${id && missing.size ? `<button class="ki" id="ed-fill">KI: Lücken hier füllen</button>` : ""}</div>
       <div class="row"><button class="ghost" data-close="1">Abbrechen</button><button class="primary" id="ed-save">Speichern</button></div></div>`);
   if (table === "character_relations") {
     const form = $("#ed");
-    const pick = (n) => { const x = form.elements[n]; return x && x.value ? x.options[x.selectedIndex].text : "…"; };
+    const pick = (n) => { const x = form.elements[n]; return x && x.value ? x.options[x.selectedIndex].text : (row[n + "__name"] || "…"); };
+    const bruch = za && za.lebensspanne.bis != null ? za.lebensspanne.bis : null;
     const satz = () => {
-      const bruch = form.elements.ended_world_time && form.elements.ended_world_time.value;
       $("#rel-satz").innerHTML = `<b>${esc(pick("character_id"))}</b> ist <b>${esc(pick("kind"))}</b> von <b>${esc(pick("other_id"))}</b>`
-        + (bruch ? ` <span class="chip st-fehler">gebrochen seit ${esc(bruch)}</span>` : "");
+        + (bruch != null ? ` <span class="chip st-fehler">gebrochen ab ${esc(numTxt(bruch))}</span>` : "");
     };
-    ["character_id", "kind", "other_id", "ended_world_time"].forEach((n) => form.elements[n] && form.elements[n].addEventListener("input", satz));
+    ["character_id", "kind", "other_id"].forEach((n) => form.elements[n] && form.elements[n].addEventListener("input", satz));
     satz();
   }
+  if (za) zeitachseBind(table, id, za, t);
   $("#ed-save").onclick = () => guard(async () => {
     const body = Object.fromEntries(new FormData($("#ed")).entries());
+    if (id && t != null) {  // Zeitstand: nur was sich gegenüber dem Stand zu t ändert
+      const norm = (v) => (v == null ? "" : String(v));
+      const felder = Object.fromEntries(Object.entries(body).filter(([k, v]) => (cfg.zeitfelder || []).includes(k) && norm(v) !== norm(row[k])));
+      if (!Object.keys(felder).length) throw new Error("Keine Änderung gegenüber dem Stand zu diesem Zeitpunkt.");
+      await api(W(`/zeitachse/${table}/${id}`), { method: "POST", body: { ab: t, felder, anlass: $("#za-anlass").value } });
+      toast(`Gespeichert – gilt ab Weltzeit ${numTxt(t)}.`, "ok"); editDialog(table, id, {}, t); return;
+    }
     if (id) await api(W(`/rows/${table}/${id}`), { method: "PUT", body });
     else await api(W(`/rows/${table}`), { method: "POST", body });
     closeModal(); toast("Gespeichert.", "ok"); render();
@@ -1957,6 +2175,50 @@ async function editDialog(table, id, defaults = {}) {
     await api(W(`/rows/${table}/${id}`), { method: "DELETE" }); closeModal(); toast("Gelöscht."); render();
   });
   if ($("#ed-fill")) $("#ed-fill").onclick = () => { closeModal(); fillGaps(table, id); };
+}
+
+function zeitachseHtml(table, za, t, cfg) {
+  const b = za.bereich, life = za.lebensspanne, ex = za.existenz || ["beginnt", "endet"];
+  const punkte = [...new Set(za.staende.map((s) => s.ab))].sort((x, y) => x - y);
+  const lo = Math.min(b.min, ...punkte), hi = Math.max(b.max, ...punkte), step = (hi - lo) / 1000 || 1;
+  const cur = t != null ? t : (b.jetzt != null ? b.jetzt : lo);
+  return `<div class="card stack zeitachse" style="margin-top:12px"><div class="row spread"><b>⏱ Zeitachse</b>
+      <span class="small muted">${t == null ? "Grundstand (so beginnt der Eintrag)" : `Stand bei Weltzeit ${esc(numTxt(t))}`}</span></div>
+    <input type="range" id="za-r" min="${lo}" max="${hi}" step="${step}" value="${cur}" list="za-ticks" style="width:100%">
+    <datalist id="za-ticks">${punkte.map((p) => `<option value="${p}"></option>`).join("")}</datalist>
+    <div class="row small muted" style="justify-content:space-between;margin-top:-6px"><span>${esc(numTxt(lo))}</span><span>${esc(numTxt(hi))}</span></div>
+    <div class="row"><input type="number" id="za-t" step="any" value="${t != null ? t : ""}" placeholder="Weltzeit" style="max-width:150px">
+      <button class="primary" id="za-go">Zeitpunkt zeigen</button><button class="ghost" id="za-base" ${t == null ? "disabled" : ""}>Grundstand</button>
+      ${b.jetzt != null ? `<button class="ghost" id="za-now" title="Zeit-Cursor der Stränge">Jetzt (${esc(numTxt(b.jetzt))})</button>` : ""}
+      ${punkte.map((p) => `<button class="chip" data-za="${p}" ${p === t ? 'style="border-color:var(--ki)"' : ""}>${esc(numTxt(p))}</button>`).join("")}</div>
+    <p class="small muted" style="margin:0">Regler oder Weltzeit wählen → das Formular oben zeigt den Stand von damals. Was du dort änderst und
+      speicherst, gilt ab diesem Zeitpunkt (z. B. Mensch → Vampir, Dorfplatz → Parkplatz). Davor bleibt alles, wie es war.</p>
+    <div class="row"><div class="field"><label>${esc(ex[0])} ab</label><input id="za-ab" type="number" step="any" value="${life.ab ?? ""}" placeholder="schon immer" style="max-width:130px"></div>
+      <div class="field"><label>${esc(ex[1])} ab</label><input id="za-bis" type="number" step="any" value="${life.bis ?? ""}" placeholder="offen" style="max-width:130px"></div>
+      <div class="field" style="flex:1"><label>Grund des Endes</label><input id="za-bis-grund" value="${esc(life.bis_anlass || "")}" placeholder="z. B. Verrat, Abriss, Tod"></div>
+      <button class="ghost" id="za-life" style="align-self:flex-end">Lebensspanne speichern</button></div>
+    ${za.staende.length ? `<table class="small"><tr><th>ab Weltzeit</th><th>Feld</th><th>Wert</th><th>Anlass</th><th></th></tr>
+      ${za.staende.map((s) => `<tr><td><a href="#" data-za="${s.ab}">${esc(numTxt(s.ab))}</a></td><td>${esc(s.label)}</td><td>${esc(s.wert ?? "—")}</td>
+        <td class="muted">${esc(s.anlass || "")}${s.von === "ki" ? " · KI" : ""}</td><td><button class="ghost small" data-za-del="${s.id}" title="Zeitstand entfernen">✕</button></td></tr>`).join("")}</table>`
+      : '<div class="small muted">Noch keine Veränderungen über die Zeit.</div>'}</div>`;
+}
+
+function zeitachseBind(table, id, za, t) {
+  const open = (x) => editDialog(table, id, {}, x === "" || x == null ? null : Number(x));
+  $("#za-r").onchange = (e) => open(e.target.value);
+  $("#za-r").oninput = (e) => { $("#za-t").value = e.target.value; };
+  $("#za-go").onclick = () => open($("#za-t").value);
+  $("#za-t").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); open($("#za-t").value); } };
+  $("#za-base").onclick = () => open(null);
+  if ($("#za-now")) $("#za-now").onclick = () => open(za.bereich.jetzt);
+  document.querySelectorAll("[data-za]").forEach((b) => (b.onclick = (e) => { e.preventDefault(); open(b.dataset.za); }));
+  document.querySelectorAll("[data-za-del]").forEach((b) => (b.onclick = () => confirm("Diesen Zeitstand entfernen?") && guard(async () => {
+    await api(W(`/zeitachse/stand/${b.dataset.zaDel}`), { method: "DELETE" }); toast("Entfernt."); open(t);
+  })));
+  $("#za-life").onclick = () => guard(async () => {
+    await api(W(`/zeitachse/${table}/${id}/lebensspanne`), { method: "PUT", body: { ab: $("#za-ab").value, bis: $("#za-bis").value, anlass: $("#za-bis-grund").value } });
+    toast("Lebensspanne gespeichert.", "ok"); open(t);
+  });
 }
 
 async function fillGaps(table, id) {
@@ -2765,10 +3027,50 @@ SUB.darstellung = async (el) => {
   });
 };
 
+const bytesTxt = (b) => (b >= 1073741824 ? `${(b / 1073741824).toFixed(2)} GB` : b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : b ? `${Math.max(1, Math.round(b / 1024))} KB` : "0 KB");
+const numTxt = (n) => Number(n || 0).toLocaleString("de-DE");
+const sinceTxt = (ts) => {
+  if (!ts) return "";
+  const d = new Date(String(ts).replace(" ", "T"));
+  const days = Math.floor((Date.now() - d) / 86400000);
+  return isNaN(days) ? "" : days < 1 ? "heute" : days === 1 ? "seit gestern" : days < 60 ? `seit ${days} Tagen` : `seit ${Math.round(days / 30.4)} Monaten`;
+};
+
+function weltSteckbrief(k) {
+  const g = k.groesse, f = k.folgen, ki = k.ki, of = k.offen;
+  const fact = (label, value, hint) => `<div class="field" style="min-width:150px"><label>${esc(label)}</label><div><b>${value}</b>${hint ? `<div class="small muted">${hint}</div>` : ""}</div></div>`;
+  const bestand = Object.values(k.bestand).filter((x) => x.offen + x.backstage > 0);
+  const offen = [[of.luecken, "Lücken"], [of.vorschlaege, "offene Vorschläge"], [of.impulse, "offene Impulse"], [of.raetsel, "ungelöste Rätsel"],
+    [of.codes, "unaufgelöste Codes"], [f.nicht_fertig, "Folgen nicht fertig"], [ki.laeufe_fehler, "KI-Läufe mit Fehler"]].filter(([n]) => n);
+  return `<div class="card stack" id="w-steckbrief"><h3 style="margin:0">Steckbrief</h3>
+    <div class="row"><div class="field" style="flex:2"><label>Name</label><input id="w-name" maxlength="120" value="${esc(k.name)}"></div>
+      <button class="primary" id="w-name-save" style="align-self:flex-end">Speichern</button></div>
+    <div class="field"><label>Beschreibung</label><textarea id="w-beschr" rows="2" maxlength="2000">${esc(k.beschreibung || "")}</textarea></div>
+    <div class="row" style="align-items:flex-start">
+      ${fact("Angelegt", esc(k.angelegt || "–"), sinceTxt(k.angelegt))}
+      ${fact("Zuletzt geändert", esc(k.geaendert || "–"), `${numTxt(k.aenderungen)} Änderungen im Protokoll`)}
+      ${fact("Größe gesamt", bytesTxt(g.gesamt), `Datenbank ${bytesTxt(g.datenbank)} · Audio ${bytesTxt(g.audio)} · Sicherungen ${bytesTxt(g.sicherungen)}`)}
+      ${fact("Folgen", numTxt(f.anzahl), `${f.geschichten ? `+ ${numTxt(f.geschichten)} Einzelgeschichten · ` : ""}${numTxt(f.woerter)} Wörter${f.woerter ? ` (≈ ${numTxt(Math.round(f.woerter / 135 / 60 * 10) / 10)} h Hörzeit)` : ""}`)}
+      ${fact("Hörbücher", numTxt(g.hoerbuecher), `${numTxt(g.audio_dateien)} Audiodateien`)}
+      ${fact("Weltzeit", k.weltzeit.bis != null ? numTxt(k.weltzeit.bis) : "–", `${numTxt(k.weltzeit.straenge_aktiv)} aktive Stränge`)}
+      ${fact("KI-Nutzung", `${numTxt(ki.laeufe)} Läufe`, `${numTxt(ki.aufrufe)} Aufrufe · ${numTxt(Math.round(ki.zeichen / 1000))} Tsd. Zeichen${ki.letzter_lauf ? ` · zuletzt ${esc(ki.letzter_lauf)}` : ""}`)}
+    </div>
+    ${f.letzte ? `<div class="small muted">Letzte Folge: „${esc(f.letzte)}“${f.letzte_am ? ` · ${esc(f.letzte_am)}` : ""}${f.erste ? ` · erste am ${esc(f.erste)}` : ""}</div>` : ""}
+    <div><label class="small muted">Offene Punkte &amp; Risiken</label><div class="row" style="gap:6px;margin-top:4px">${offen.length
+      ? offen.map(([n, l]) => `<span class="chip st-offen">${numTxt(n)} ${esc(l)}</span>`).join("") : '<span class="chip st-fertig">nichts offen</span>'}</div></div>
+    <details><summary class="muted">Inhalt im Detail (${bestand.length} Bereiche)</summary>
+      <table>${bestand.map((x) => `<tr><td>${esc(x.label)}</td><td style="text-align:right"><b>${numTxt(x.offen)}</b></td>
+        <td class="small muted">${x.backstage ? `+ ${numTxt(x.backstage)} backstage` : ""}</td></tr>`).join("")}</table></details>
+    <div class="expert small muted">Datei: <code>${esc(k.datei)}</code> · Kurzname <code>${esc(k.slug)}</code> (bleibt beim Umbenennen gleich) · Schema ${esc(k.schema)}
+      ${k.parallel_von ? ` · Parallelwelt von „${esc(k.parallel_von.name)}“` : ""}${ki.modelle.length ? ` · Modelle: ${esc(ki.modelle.join(", "))}` : ""}
+      · ${numTxt(g.sicherungen_anzahl)} Sicherungen</div></div>`;
+}
+
 SUB.welt = async (el) => {
   if (!S.world) { el.innerHTML = '<div class="card empty">Erst eine Welt anlegen.</div>'; return; }
-  const o = await api(W("/overview"));
-  el.innerHTML = `<h2>Diese Welt: ${esc(o.meta.name || S.world)}</h2><div class="card stack">
+  if (worldLocked()) { lockedView(el); return; }
+  const [o, k, ti] = await Promise.all([api(W("/overview")), api(W("/steckbrief")), api("/api/tresor")]);
+  el.innerHTML = `<h2>Diese Welt: ${esc(k.name || o.meta.name || S.world)}</h2>${weltSteckbrief(k)}${tresorCard(k.tresor, ti)}<div class="card stack">
     <label class="row" style="margin:0;color:var(--text);text-transform:none;letter-spacing:0;font-size:14px;font-weight:400">
       <input type="checkbox" id="s-auto" style="width:auto" ${o.meta.einstellungen.auto_uebernehmen === "1" ? "checked" : ""}>
       KI-Vorschläge automatisch übernehmen (außer bei Rückfragen der KI)</label>
@@ -2818,6 +3120,11 @@ SUB.welt = async (el) => {
         <button class="ghost" id="s-var-save">Speichern</button></div></div>
       <p class="small muted">Varianten werden nie automatisch übernommen. Unter „Vorschläge“ stehen sie als „Variante 1/2 …“; übernimmst du eine,
         gelten die anderen derselben Runde als verworfen (sie bleiben im Verlauf sichtbar).</p></div>`;
+  tresorBind(el);
+  $("#w-name-save").onclick = () => guard(async () => {
+    await api(W("/name"), { method: "POST", body: { name: $("#w-name").value, beschreibung: $("#w-beschr").value } });
+    await loadWorlds(S.world); toast("Gespeichert.", "ok"); render();
+  });
   $("#s-var-save").onclick = () => guard(async () => {
     await api(W("/settings"), { method: "POST", body: { weltenbau_varianten: $("#s-var").value } }); toast("Gespeichert.", "ok");
   });
@@ -3192,7 +3499,17 @@ function ttsServerForm(s, typen, preset) {
       <div class="field"><label>Sprache (leer = je Stimme)</label><input data-f="sprache" value="${esc(s.sprache || "")}" placeholder="de" style="max-width:90px"></div>
       <div class="field"><label>Max. Zeichen je Anfrage</label><input data-f="max_zeichen" type="number" min="50" max="5000" value="${esc(s.max_zeichen || 400)}" style="max-width:110px"></div>
       <div class="field"><label>Zeitlimit (s)</label><input data-f="timeout" type="number" min="10" max="3600" value="${esc(s.timeout || 300)}" style="max-width:100px"></div>
-      ${needsKey ? "" : keyField}</div>`;
+      ${needsKey ? "" : keyField}</div>${ttsTempoFields(s)}`;
+}
+
+function ttsTempoFields(s) {
+  if (!s.id || !s.regie) return "";
+  const st = s.tempo_stile || {};
+  const inp = (f, v, ph) => `<input data-f="${esc(f)}" type="number" min="60" max="320" step="1" value="${esc(v || "")}" placeholder="${esc(ph)}" style="max-width:90px">`;
+  return `<details class="expert" ${s.tempo_wpm || Object.keys(st).length ? "open" : ""}><summary class="muted">⏱ Sprechtempo (Wörter pro Minute)</summary>
+    <p class="small muted" style="margin:6px 0">Leer = natürliches Tempo der Stimme. Libra misst jedes Stück und streckt es genau auf diesen Wert, ohne die Tonhöhe zu ändern (60–320; Hörbuch meist 140–170). Ein Wert beim Stil geht vor dem allgemeinen. Nach einer Änderung werden betroffene Stücke neu gesprochen.</p>
+    <div class="row"><div class="field"><label>Allgemein</label>${inp("tempo_wpm", s.tempo_wpm, "natürlich")}</div>
+      ${(s.regie.stile || []).map((n) => `<div class="field"><label>${esc(n)}</label>${inp("tempo_stil:" + n, st[n], s.tempo_wpm ? String(s.tempo_wpm) : "natürlich")}</div>`).join("")}</div></details>`;
 }
 
 function ttsGuide(p) {
@@ -3244,7 +3561,7 @@ SUB.tts = async (el) => {
       <button class="ghost" data-tarch="${s.id}">Archivieren</button></div>
     <div class="hidden stack" data-teditbox="${s.id}">${ttsServerForm(s, t.typen, presetOf(s))}<div class="row"><button class="primary" data-tsave="${s.id}">Speichern</button></div></div>
     ${s.stimmen_anzahl ? `<details><summary class="muted">${s.stimmen_anzahl} Stimmen – Hörprobe per ▶</summary>
-      <div class="row small" style="margin:8px 0"><input data-tprobe-text placeholder="Probetext (leer = Standardsatz)"></div>
+      <div class="row small" style="margin:8px 0"><input data-tprobe-text placeholder="Probetext (leer = Standardsatz)">${s.regie && (s.regie.stile || []).length ? `<select data-tprobe-stil title="Sprechstil der Hörprobe (mit eingestelltem Tempo)"><option value="">ohne Stil</option>${s.regie.stile.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("")}</select>` : ""}</div>
       <table>${s.stimmen.map((v) => `<tr><td>${esc(v.name)}</td><td class="small muted">${esc(v.sprache || "")}</td><td class="small muted">${esc(v.geschlecht || "")}</td>
         <td><button class="ghost" data-tplay="${esc(v.id)}">▶</button></td></tr>`).join("")}</table></details>` : ""}</div>`).join("");
   const pre = S.ttsPreset ? t.presets.find((p) => p.id === S.ttsPreset) : null;
@@ -3304,8 +3621,9 @@ SUB.tts = async (el) => {
   el.querySelectorAll("[data-tplay]").forEach((b) => (b.onclick = () => {
     const card = b.closest("[data-srv]");
     const text = ($("[data-tprobe-text]", card) || {}).value || "";
+    const stil = ($("[data-tprobe-stil]", card) || {}).value || "";
     b.textContent = "…";
-    const a = new Audio(`/api/tts/server/${card.dataset.srv}/probe?stimme=${encodeURIComponent(b.dataset.tplay)}&text=${encodeURIComponent(text)}`);
+    const a = new Audio(`/api/tts/server/${card.dataset.srv}/probe?stimme=${encodeURIComponent(b.dataset.tplay)}&text=${encodeURIComponent(text)}${stil ? `&stil=${encodeURIComponent(stil)}` : ""}`);
     a.onplaying = () => (b.textContent = "▶");
     a.onerror = () => { b.textContent = "▶"; toast("Hörprobe fehlgeschlagen – Server prüfen.", "bad"); };
     a.play().catch(() => {});
@@ -3861,8 +4179,8 @@ async function netzView(main) {
   function aufbauen() {
     const id2 = new Map(figuren.map((f) => [f.id, f]));
     edges = bez.filter((b) => id2.has(b.character_id) && id2.has(b.other_id)).map((b) => ({
-      id: b.id, von: b.character_id, zu: b.other_id, art: b.kind, familie: FAMILIE.has(b.kind), gebrochen: b.ended_world_time != null,
-      grund: b.reason || "", seit: b.since_world_time, bruch: b.ended_world_time, bruchGrund: b.break_reason || "" }))
+      id: b.id, von: b.character_id, zu: b.other_id, art: b.kind, familie: FAMILIE.has(b.kind), gebrochen: !!(b.__zeit && b.__zeit.bis != null),
+      grund: b.reason || "", seit: b.__zeit ? b.__zeit.ab : null, bruch: b.__zeit ? b.__zeit.bis : null, bruchGrund: (b.__zeit && b.__zeit.bis_anlass) || "" }))
       .filter((e) => (e.gebrochen ? NETZ.opt.gebrochen : true) && (e.familie ? NETZ.opt.familie : NETZ.opt.andere));
     const verbunden = new Set(edges.flatMap((e) => [e.von, e.zu]));
     nodes = figuren.filter((f) => NETZ.opt.einzeln || verbunden.has(f.id) || f.id === fokus).map((f) => ({

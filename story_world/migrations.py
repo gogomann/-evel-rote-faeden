@@ -24,6 +24,11 @@ Version 20 = Genre-Vorlagen nachziehen: neue Vorlagen (z. B. Liebe, Erotik) in b
              gleichnamige vorhandene Genres bleiben unverändert.
 Version 21 = Genre-Vorlagen nachziehen (Grusel für Erwachsene).
 Version 22 = KI-Aufrufe vollständig nachvollziehbar: Überlegung (Reasoning) und gesendete Parameter samt Zeiten je Aufruf.
+Version 23 = Zeitachse (zeit.py): Tabelle zeitstaende („ab Weltzeit X gilt Feld = Wert“, Lebensspanne über _existiert),
+             Figuren mit Feld „Zustand“. Die alten Zeitfelder werden überführt: Status-Verlauf und Aufenthalt von Figuren,
+             Jobs von–bis, Beziehungen seit/Bruch (samt Grund), Technik „erstes Auftreten“. Die alten Tabellen bleiben als
+             alt_v22_character_status_history / alt_v22_character_presence erhalten, die alten Spalten unverändert
+             (werden nicht mehr gelesen).
 
 Vor jeder Schemaänderung einer Datei mit Inhalt wird automatisch eine
 Sicherung per SQLite-Online-Backup angelegt.
@@ -37,7 +42,7 @@ from pathlib import Path
 
 from .database import initialize
 
-LATEST_VERSION = 22
+LATEST_VERSION = 23
 
 # Schemaänderungen bestehender Welten seit Programmstart – für den Hinweis in der Oberfläche nach einem Update.
 REPORTS: list = []
@@ -566,6 +571,54 @@ def _migrate_to_22(connection: sqlite3.Connection) -> None:
             connection.execute(f"ALTER TABLE ai_calls ADD COLUMN {name} TEXT")
 
 
+def _migrate_to_23(connection: sqlite3.Connection) -> None:
+    """Zeitachse: zeitstaende anlegen und die alten Zeitfelder hineinführen (nichts wird gelöscht)."""
+    import json
+    from .zeit import EXISTENZ, SCHEMA
+    for sql in SCHEMA.split(";"):  # executescript würde die laufende Transaktion beenden
+        if sql.strip():
+            connection.execute(sql)
+    if "status" not in _columns(connection, "characters"):
+        connection.execute("ALTER TABLE characters ADD COLUMN status TEXT")
+    tables = _tables(connection)
+
+    def put(table, row_id, ab, feld, wert, anlass=None):
+        connection.execute(
+            "INSERT INTO zeitstaende (tabelle, eintrag_id, ab, feld, wert, anlass, created_by) VALUES (?, ?, ?, ?, ?, ?, 'system') "
+            "ON CONFLICT(tabelle, eintrag_id, feld, ab) DO UPDATE SET wert = excluded.wert, "
+            "anlass = COALESCE(excluded.anlass, anlass)",
+            (table, row_id, float(ab), feld, json.dumps(wert, ensure_ascii=False), anlass))
+
+    if "character_status_history" in tables:
+        for r in connection.execute("SELECT character_id, world_time, status FROM character_status_history ORDER BY world_time, id").fetchall():
+            put("characters", r[0], r[1], "status", r[2], "aus dem Status-Verlauf übernommen")
+        connection.execute("ALTER TABLE character_status_history RENAME TO alt_v22_character_status_history")
+    if "character_presence" in tables:
+        rows = connection.execute("SELECT character_id, location_id, world_start, world_end FROM character_presence "
+                                  "ORDER BY character_id, world_start, id").fetchall()
+        starts = {(r[0], float(r[2])) for r in rows}
+        for r in rows:
+            put("characters", r[0], r[2], "location_id", r[1], "aus dem Aufenthalt übernommen")
+        for r in rows:
+            if r[3] is not None and (r[0], float(r[3])) not in starts:
+                put("characters", r[0], r[3], "location_id", None, "Aufenthalt endet (übernommen)")
+        connection.execute("ALTER TABLE character_presence RENAME TO alt_v22_character_presence")
+    life = (("jobs", "from_world_time", "to_world_time", None),
+            ("character_relations", "since_world_time", "ended_world_time", "break_reason"),
+            ("technologies", "first_world_time", None, None))
+    for table, start, end, reason in life:
+        cols = _columns(connection, table)
+        if start not in cols:
+            continue
+        select = ", ".join(c for c in ("id", start, end, reason) if c)
+        for r in connection.execute(f"SELECT {select} FROM {table}").fetchall():
+            row = dict(zip([c for c in ("id", start, end, reason) if c], r))
+            if row.get(start) is not None:
+                put(table, row["id"], row[start], EXISTENZ, True)
+            if end and row.get(end) is not None:
+                put(table, row["id"], row[end], EXISTENZ, False, (row.get(reason) or None) if reason else None)
+
+
 def _sync_genre_presets(connection: sqlite3.Connection) -> None:
     """Fehlende Genre-Vorlagen als System-Genres ergänzen; vorhandene (gleicher Name) werden nicht angetastet.
 
@@ -660,6 +713,8 @@ def migrate(connection: sqlite3.Connection, db_path: Path | None = None) -> dict
             _sync_genre_presets(connection)
         if version < 22:
             _migrate_to_22(connection)
+        if version < 23:
+            _migrate_to_23(connection)
         connection.execute(f"PRAGMA user_version = {LATEST_VERSION}")
         connection.execute("COMMIT")
     except Exception:

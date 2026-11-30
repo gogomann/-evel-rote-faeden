@@ -6,6 +6,9 @@ Ebene 3 – Szene (Autor):      nur Besetzung, Orte und Technik der Folge, Wisse
 Prüfer und Archivar:          Datensätze, die im Text erwähnt werden, plus Namensverzeichnis gegen Doppelungen
 
 Welche Datensätze dazugehören, entscheidet der Code (über Kennungen), nicht die KI.
+
+Zeitachse (zeit.py): Mit Zeitpunkt (until) zeigen die Datensätze den Stand von damals – frühere Werte unter „frueher“,
+Späteres fehlt. Ohne Zeitpunkt: Grundstand plus „verlauf“. Der Überblick zeigt den Stand am Zeit-Cursor („jetzt“).
 """
 
 from __future__ import annotations
@@ -13,18 +16,26 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from . import service
+from . import service, zeit
 
 ALWAYS = ("world_rules",)
 FOCUS_TABLES = ("characters", "locations", "peoples", "technologies", "organizations", "threads", "events", "snippets")
 
 
-def _rows(conn: sqlite3.Connection, table: str, where: str = "", params: tuple = ()) -> list:
+def _rows(conn: sqlite3.Connection, table: str, where: str = "", params: tuple = (), at: float | None = None) -> list:
     cfg = service.ENTITIES[table]
     cols = ["id"] + [f[0] for f in cfg["fields"]] + ["visibility"]
-    out = []
-    for r in conn.execute(f"SELECT {', '.join(cols)} FROM {table} {where} ORDER BY id", params):
-        out.append({k: v for k, v in dict(r).items() if not service._empty(v)})
+    return zeit.snapshot_rows(conn, table, cols, at, where, params)
+
+
+def _names(conn: sqlite3.Connection, table: str) -> dict:
+    """{id: [alle Namen über die Zeit]} – Grundstand zuerst."""
+    title = service.ENTITIES[table]["title"]
+    variants = zeit.name_varianten(conn, table)
+    out = {}
+    for rid, name in conn.execute(f"SELECT id, {title} FROM {table}"):
+        names = [str(name)] if not service._empty(name) else []
+        out[rid] = names + [n for n in variants.get(rid, []) if n not in names]
     return out
 
 
@@ -42,31 +53,36 @@ def name_index(conn: sqlite3.Connection) -> dict:
     out = {}
     for table in ("characters", "locations", "peoples", "technologies", "organizations", "threads", "events",
                   "languages", "calendars", "mysteries", "codes"):
-        title = service.ENTITIES[table]["title"]
-        out[table] = [[r[0], _short(r[1], 60)] for r in conn.execute(f"SELECT id, {title} FROM {table} ORDER BY id")]
+        out[table] = [[rid, _short(" / ".join(names), 90)] for rid, names in sorted(_names(conn, table).items())]
     return out
 
 
 def overview(conn: sqlite3.Connection) -> dict:
-    """Ebene 1: kompakter Überblick über die ganze Welt (wenige zehntausend Zeichen statt des ganzen Kanons)."""
+    """Ebene 1: kompakter Überblick über die ganze Welt (wenige zehntausend Zeichen statt des ganzen Kanons) –
+    Figuren, Orte, Völker, Technik und Organisationen im Stand am Zeit-Cursor („jetzt“)."""
+    now = zeit.jetzt(conn)
+
+    def at(table):
+        return zeit.rows_at(conn, table, now) if now is not None else zeit.rows_at(conn, table, None)
+
     threads = [{"id": r["id"], "titel": r["title"], "ebene": r["level"], "status": r["status"],
                 "praemisse": _short(r["premise"], 240), "weltzeit": r["world_time_cursor"], "genre_id": r["genre_id"]}
                for r in conn.execute("SELECT * FROM threads ORDER BY id")]
-    peoples = [{"id": r[0], "name": r[1], "kern": _short(r[2], 120)}
-               for r in conn.execute("SELECT id, name, COALESCE(culture, origin) FROM peoples ORDER BY id")]
-    big = [{"id": r[0], "name": r[1], "art": r[2], "in": r[3]} for r in conn.execute(
-        "SELECT id, name, kind, parent_id FROM locations WHERE level IN ('makro', 'meso') OR level IS NULL ORDER BY id")]
+    peoples = [{"id": r["id"], "name": r["name"], "kern": _short(r.get("culture") or r.get("origin"), 120)}
+               for r in at("peoples")]
+    big = [{"id": r["id"], "name": r["name"], "art": r.get("kind"), "in": r.get("parent_id")}
+           for r in at("locations") if r.get("level") in ("makro", "meso", None)]
     mysteries = [{"id": r[0], "raetsel": _short(r[1], 200), "status": r[2], "wahrheit": _short(r[3], 200)}
                  for r in conn.execute("SELECT id, description, status, truth FROM mysteries WHERE status != 'aufgeloest'")]
     important = [{"id": r[0], "titel": r[1], "weltzeit": r[2]} for r in conn.execute(
         "SELECT id, title, world_time FROM events WHERE important = 1 ORDER BY world_time DESC LIMIT 20")]
     snippets = [{"id": r[0], "titel": r[1], "art": r[2]} for r in conn.execute(
         "SELECT id, title, kind FROM snippets WHERE status = 'offen' ORDER BY id")]
-    figures = [{"id": r[0], "name": r[1], "rolle": _short(r[2], 60), "volk_id": r[3]} for r in conn.execute(
-        "SELECT id, name, role, people_id FROM characters ORDER BY id")]
-    techs = [[r[0], r[1]] for r in conn.execute("SELECT id, name FROM technologies ORDER BY id")]
-    orgs = [[r[0], r[1]] for r in conn.execute("SELECT id, name FROM organizations ORDER BY id")]
-    return {"straenge": threads, "voelker": peoples, "grosse_orte": big, "figuren_kurz": figures,
+    figures = [{"id": r["id"], "name": r["name"], "rolle": _short(r.get("role"), 60), "volk_id": r.get("people_id"),
+                **({"zustand": r["status"]} if r.get("status") else {})} for r in at("characters")]
+    techs = [[r["id"], r["name"]] for r in at("technologies")]
+    orgs = [[r["id"], r["name"]] for r in at("organizations")]
+    return {"weltzeit_jetzt": now, "straenge": threads, "voelker": peoples, "grosse_orte": big, "figuren_kurz": figures,
             "technik_kurz": techs, "organisationen_kurz": orgs,
             "offene_raetsel": mysteries, "wichtige_termine": important, "offene_einschuebe": snippets,
             "weltregeln": [r[0] for r in conn.execute("SELECT rule FROM world_rules ORDER BY id")]}
@@ -86,7 +102,7 @@ def focus(conn: sqlite3.Connection, ids: dict, until: float | None = None) -> di
     """Ebene 2/3: vollständige Datensätze der Beteiligten samt Umfeld (Volk, Ort mit Pfad, Beziehungen, Jobs, Wissen)."""
     want = {t: _ids(ids.get(t)) for t in FOCUS_TABLES}
     chars = _rows(conn, "characters", f"WHERE id IN ({','.join('?' * len(want['characters']))})",
-                  tuple(want["characters"])) if want["characters"] else []
+                  tuple(want["characters"]), until) if want["characters"] else []
     for c in chars:
         if c.get("people_id"):
             want["peoples"].add(c["people_id"])
@@ -99,12 +115,12 @@ def focus(conn: sqlite3.Connection, ids: dict, until: float | None = None) -> di
             want["locations"].add(t["location_id"])
         if t.get("pov_id") and t["pov_id"] not in want["characters"]:
             want["characters"].add(t["pov_id"])
-            chars += _rows(conn, "characters", "WHERE id = ?", (t["pov_id"],))
+            chars += _rows(conn, "characters", "WHERE id = ?", (t["pov_id"],), until)
     cids = tuple(c["id"] for c in chars)
     marks = ",".join("?" * len(cids))
     relations = _rows(conn, "character_relations", f"WHERE character_id IN ({marks}) OR other_id IN ({marks})",
-                      cids + cids) if cids else []
-    jobs = _rows(conn, "jobs", f"WHERE character_id IN ({marks})", cids) if cids else []
+                      cids + cids, until) if cids else []
+    jobs = _rows(conn, "jobs", f"WHERE character_id IN ({marks})", cids, until) if cids else []
     for j in jobs:
         if j.get("organization_id"):
             want["organizations"].add(j["organization_id"])
@@ -129,10 +145,10 @@ def focus(conn: sqlite3.Connection, ids: dict, until: float | None = None) -> di
                               ("organizations", "organisationen", want["organizations"]),
                               ("events", "ereignisse", want["events"]), ("snippets", "einschuebe", want["snippets"])):
         if extra:
-            out[key] = _rows(conn, table, f"WHERE id IN ({','.join('?' * len(extra))})", tuple(extra))
+            out[key] = _rows(conn, table, f"WHERE id IN ({','.join('?' * len(extra))})", tuple(extra), until)
     if out.get("voelker"):
         pids = tuple(p["id"] for p in out["voelker"])
-        out["sprachen"] = _rows(conn, "languages", f"WHERE people_id IN ({','.join('?' * len(pids))})", pids)
+        out["sprachen"] = _rows(conn, "languages", f"WHERE people_id IN ({','.join('?' * len(pids))})", pids, until)
         cals = tuple({p["calendar_id"] for p in out["voelker"] if p.get("calendar_id")})
         if cals:
             out["kalender"] = _rows(conn, "calendars", f"WHERE id IN ({','.join('?' * len(cals))})", cals)
@@ -143,8 +159,8 @@ def focus(conn: sqlite3.Connection, ids: dict, until: float | None = None) -> di
             f"({','.join('?' * len(tids))})", tids)]
     for table in ALWAYS:
         out[table] = _rows(conn, table)
-    out["raetsel"] = _rows(conn, "mysteries", "WHERE status != 'aufgeloest'")
-    out["codes"] = _rows(conn, "codes")
+    out["raetsel"] = _rows(conn, "mysteries", "WHERE status != 'aufgeloest'", (), until)
+    out["codes"] = _rows(conn, "codes", "", (), until)
     if until is not None:
         out["ereignisse_bis_jetzt"] = [{"id": r[0], "titel": r[1], "weltzeit": r[2]} for r in conn.execute(
             "SELECT id, title, world_time FROM events WHERE world_time <= ? ORDER BY world_time DESC LIMIT 25",
@@ -157,15 +173,16 @@ def mentioned(conn: sqlite3.Connection, text: str) -> dict:
     low = (text or "").lower()
     out: dict = {}
     for table in ("characters", "locations", "peoples", "technologies", "organizations", "threads", "events"):
-        title = service.ENTITIES[table]["title"]
-        for rid, name in conn.execute(f"SELECT id, {title} FROM {table}"):
-            name = str(name or "").strip().lower()
-            if len(name) >= 3 and name in low:
-                out.setdefault(table, []).append(rid)
-            elif table == "characters" and name:
-                first = name.split()[0]  # Figuren werden oft nur mit Vornamen genannt
-                if len(first) >= 4 and (f" {first}" in f" {low}" or f"[{first}" in low):
+        for rid, names in _names(conn, table).items():  # auch frühere/spätere Namen („Dorfplatz“ = „Parkplatz“)
+            for name in names:
+                name = str(name or "").strip().lower()
+                hit = len(name) >= 3 and name in low
+                if not hit and table == "characters" and name:
+                    first = name.split()[0]  # Figuren werden oft nur mit Vornamen genannt
+                    hit = len(first) >= 4 and (f" {first}" in f" {low}" or f"[{first}" in low)
+                if hit:
                     out.setdefault(table, []).append(rid)
+                    break
     return out
 
 

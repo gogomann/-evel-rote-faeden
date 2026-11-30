@@ -169,11 +169,14 @@ def hard_checks(conn: sqlite3.Connection, plan: dict) -> list:
         cid = f.get("id") if isinstance(f, dict) else None
         if not isinstance(cid, int):
             continue
-        row = conn.execute("SELECT status FROM character_status_history WHERE character_id = ? AND world_time <= ? "
-                           "ORDER BY world_time DESC LIMIT 1", (cid, start)).fetchone()
-        if row and row[0] == "tot" and plan.get("typ") != "rueckblende":
-            name = conn.execute("SELECT name FROM characters WHERE id = ?", (cid,)).fetchone()
-            problems.append(f"{name[0] if name else cid} ist zu Weltzeit {start:g} tot")
+        from . import zeit
+        row = conn.execute("SELECT * FROM characters WHERE id = ?", (cid,)).fetchone()
+        if row is None or plan.get("typ") == "rueckblende":
+            continue
+        state = zeit.aufloesen(dict(row), zeit.staende(conn, "characters", cid), start)
+        if state is None or state.get("status") == "tot":
+            problems.append(f"{row['name'] or cid} ist zu Weltzeit {start:g} tot"
+                            + ("" if state is not None else " bzw. noch nicht oder nicht mehr da"))
     strang = plan.get("strang") or {}
     if isinstance(strang.get("id"), int) and plan.get("typ") in ("gegenwart",):
         row = conn.execute("SELECT world_time_cursor FROM threads WHERE id = ?", (strang["id"],)).fetchone()

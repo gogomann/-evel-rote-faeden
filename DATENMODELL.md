@@ -107,6 +107,19 @@ SQLite ersetzt PostgreSQL auf Wunsch des Nutzers. Basisschema in `story_world/sc
   macOS und TTS-Server ohne SSML: term/Varianten → spoken. Azure/Google: mit IPA `<phoneme>`, mit Sprache `<lang>`
   (Azure nur bei Multilingual-Stimmen, sonst IPA bzw. spoken). Der JSON-Export enthält alle Felder unter `aussprache`.
 
+## Ergänzungen Version 23 (Zeitachse – zeit.py)
+- `zeitstaende`: id, tabelle, eintrag_id, ab (Master-Weltzeit), feld, wert (JSON), anlass, event_id, visibility, created_by,
+  created_at; eindeutig je (tabelle, eintrag_id, feld, ab). „Ab Weltzeit X gilt Feld = Wert.“ Die Spalten eines Datensatzes
+  sind sein Grundstand. Lebensspanne über feld `_existiert` (true = beginnt, false = endet; ohne Eintrag: gab es schon immer).
+- Mit Zeitachse: characters, character_relations (Figur/Bezugsfigur fest), jobs (Figur fest), locations, peoples,
+  organizations, technologies, languages, mysteries, codes.
+- `characters`: + status (Zustand: lebt | verschollen | tot | unbekannt).
+- Überführt (und nicht mehr gelesen): jobs.from/to_world_time, character_relations.since/ended_world_time + break_reason,
+  technologies.first_world_time → Lebensspanne; character_status_history → Zeitstand „status“, character_presence →
+  Zeitstand „location_id“ (Ende = Ort leer). Alte Tabellen bleiben als alt_v22_character_status_history /
+  alt_v22_character_presence, alte Spalten unverändert erhalten.
+- KI-Operation `zeitstand` (tabelle, id oder "@ref", ab, felder, anlass, ereignis); `anlegen` darf "ab"/"bis"/"bis_anlass" tragen.
+
 ## Vorlage (world_meta `vorlage`, JSON)
 - titel, autor, modus (`start`|`fortsetzung`), genre_modus (`fest`|`frei`), genre_id, datei, zeichen, status
   (`liest`|`fertig`|`analyse_fehlt`|`fehler`), zusammenfassung, ton, ende, offene_faeden, strang_id, importiert
@@ -121,6 +134,15 @@ SQLite ersetzt PostgreSQL auf Wunsch des Nutzers. Basisschema in `story_world/sc
 - Weltzeit immer als Zahl. Darstellung in Volkskalender-Namen nur bei Ausgabe.
 - Backstage-Tabellen (mysteries.wahrheit) nicht an den Nutzer ausgeben, außer auf Wunsch.
 - Vektor-DB speichert Folgen-Zusammenfassungen und Fakten für Retrieval.
+
+## Ergänzungen 0.9.0 (Parallelwelten, kein neues Datenbankschema – parallelwelt.py)
+- Parallelwelt = Kopie der Welt-Datei. `world_meta` `abzweig` (JSON, nur in der Kopie): von (Slug der Urwelt), von_name, am,
+  stand {tabelle: höchste id beim Abzweigen – alles darüber ist neu}, regeln [gewählte Kategorien], uebergeben {tabelle: [ids]},
+  zuordnung {threads|episodes: {id hier: id in der Urwelt}}
+- Übernahme Bestand: ein Vorschlag (proposals) in der Urwelt mit „anlegen“-Operationen (ref „tabelle:id“), payload.herkunft
+- Übernahme Geschichte: Folge in der Urwelt mit status „freigabe“; `metrics.uebernahme` {von, von_name, folge, nr, vorschlag,
+  widersprueche (nur mit Backstage), geprueft, offen {strang, typ, welt_ende, raetsel_status, codes_verwendet, ripples}} –
+  „offen“ wird bei der Freigabe angewendet und durch „angewendet“ ersetzt; plan._parallelwelt nennt die Herkunft
 
 ## Ergänzungen 0.4.0 (Stil-Fingerabdruck, kein neues Datenbankschema)
 - Stimme: `referenz_texte` (nur art „autor“): Texte des Profils – auch fremde, z. B. ein eingelesenes Buch des Vorbilds –,

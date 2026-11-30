@@ -64,3 +64,6 @@ DATENMODELL.md
 /zusatz/llm/bin/
 /zusatz/llm/models/
 /zusatz/llm/modelle.eigen.json
+
+# Per pip --target nachinstallierte Python-Pakete (Tresor: cryptography) – nur lokal
+/zusatz/py/

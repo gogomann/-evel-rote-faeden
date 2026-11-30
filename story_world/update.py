@@ -50,7 +50,8 @@ AUTO_INTERVAL = 20 * 3600
 PROTECTED_DIRS = {"welten", "exporte", "profile_texte", "_old", "_update", ".git", "__pycache__",
                   "unsloth-tmp", "_gedaechtnis", ".venv"}
 # Mitgelieferter Libra-TTS-Server: Python-Umgebung, Modell (ca. 1–2 GB) und Einstellungen gehören dem Nutzer.
-PROTECTED_PREFIXES = ("zusatz/libra-tts/models/", "zusatz/libra-tts/.venv/", "zusatz/llm/bin/", "zusatz/llm/models/")
+PROTECTED_PREFIXES = ("zusatz/libra-tts/models/", "zusatz/libra-tts/.venv/", "zusatz/llm/bin/", "zusatz/llm/models/",
+                      "zusatz/py/")  # zusatz/py: per pip --target installierte Pakete (Tresor: cryptography)
 PROTECTED_FILES = {"zusatz/libra-tts/server.conf", "zusatz/llm/modelle.eigen.json"}
 PROTECTED_NAMES = {".mcp.json", ".DS_Store", "Thumbs.db"}
 PROTECTED_TOP = re.compile(r"^story_world\.[^/]+\.(json|tmp)$|^story_world\.[^/]+\.defekt-.*$")

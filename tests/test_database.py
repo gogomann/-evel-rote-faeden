@@ -1,7 +1,8 @@
+import json
 import sqlite3
 import unittest
 
-from story_world.database import character_at, connect, eligible_ripples, initialize, presence_conflicts
+from story_world.database import character_at, connect, eligible_ripples, initialize
 
 
 class DatabaseTests(unittest.TestCase):
@@ -19,9 +20,15 @@ class DatabaseTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("INSERT INTO knowledge (character_id, content, since_world_time, source, status) VALUES (99, 'x', 1, 'y', 'wahr')")
 
+    def _zeit(self, ab, feld, wert):
+        """Zeitstand direkt (wie zeit.setzen, ohne Protokoll): ab Weltzeit ab gilt feld = wert."""
+        self.db.execute("INSERT INTO zeitstaende (tabelle, eintrag_id, ab, feld, wert) VALUES ('characters', 1, ?, ?, ?)",
+                        (ab, feld, json.dumps(wert)))
+
     def test_character_snapshot_excludes_future_and_secret_truth(self):
-        self.db.execute("INSERT INTO character_status_history (character_id, world_time, status) VALUES (1, 10, 'tot')")
-        self.db.execute("INSERT INTO character_presence (character_id, location_id, world_start, world_end) VALUES (1, 1, 0, 10)")
+        self._zeit(10, "status", "tot")
+        self._zeit(0, "location_id", 1)
+        self._zeit(10, "location_id", None)
         self.db.execute("INSERT INTO knowledge (character_id, content, since_world_time, source, status) VALUES (1, 'Fakt', 5, 'Beobachtung', 'wahr')")
         self.db.execute("INSERT INTO knowledge (character_id, content, since_world_time, source, status) VALUES (1, 'Zukunft', 9, 'Person', 'geglaubt')")
         self.db.execute("INSERT INTO mysteries (description, truth, status) VALUES ('Rätsel', 'Geheimnis', 'offen')")
@@ -33,11 +40,13 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(character_at(self.db, 1, 10)['status'], 'tot')
         self.assertEqual(character_at(self.db, 1, 10)['locations'], [])
 
-    def test_presence_overlap_and_touching_boundaries(self):
-        self.db.executemany("INSERT INTO character_presence (character_id, location_id, world_start, world_end) VALUES (1, ?, ?, ?)", [(1, 0, 10), (2, 10, 20)])
-        self.assertEqual(presence_conflicts(self.db), [])
-        self.db.execute("INSERT INTO character_presence (character_id, location_id, world_start, world_end) VALUES (1, 2, 9, NULL)")
-        self.assertEqual(len(presence_conflicts(self.db)), 1)
+    def test_place_changes_over_time_touching_boundaries(self):
+        self._zeit(0, "location_id", 1)
+        self._zeit(10, "location_id", 2)  # verlässt A genau, wenn B beginnt
+        self.assertEqual(character_at(self.db, 1, 9.99)['locations'][0]['name'], 'A')
+        self.assertEqual(character_at(self.db, 1, 10)['locations'][0]['name'], 'B')
+        self._zeit(20, "_existiert", False)  # Lebensspanne endet
+        self.assertFalse(character_at(self.db, 1, 20)['existiert'])
 
     def test_ripples_respect_time_thread_and_completion(self):
         self.db.execute("INSERT INTO threads (id, level, world_time_cursor) VALUES (1, 'mikro', 0)")

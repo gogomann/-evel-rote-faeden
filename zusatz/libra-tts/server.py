@@ -45,6 +45,8 @@ SF_FORMATS = {"wav": ("WAV", "PCM_16"), "flac": ("FLAC", "PCM_16"), "mp3": ("MP3
               "opus": ("OGG", "OPUS")}
 FFMPEG_ARGS = {"mp3": ["-f", "mp3", "-b:a", "128k"], "opus": ["-f", "ogg", "-c:a", "libopus"],
                "aac": ["-f", "adts", "-c:a", "aac"], "flac": ["-f", "flac"], "wav": ["-f", "wav"]}
+TEMPO_MIN, TEMPO_MAX = 0.5, 2.0  # Streckfaktor (1.25 = 25 % schneller)
+WPM_MIN, WPM_MAX = 60, 320
 
 
 def read_conf(path: Path) -> dict:
@@ -102,6 +104,80 @@ def encode_audio(audio: np.ndarray, sr: int, fmt: str) -> bytes:
     return subprocess.run(cmd, input=pcm16.tobytes(), capture_output=True, check=True).stdout
 
 
+# ---------------------------------------------------------------- Tempo (Zeitstreckung ohne Tonhöhenänderung)
+
+_TAG = re.compile(r"<[^>]+>")
+_WORD = re.compile(r"[^\W_]+(?:['’-][^\W_]+)*")
+
+
+def count_words(text: str) -> int:
+    return len(_WORD.findall(_TAG.sub(" ", text or "")))
+
+
+def speech_seconds(audio: np.ndarray, sr: int, threshold: float = 0.01) -> float:
+    """Dauer ohne Stille am Anfang und Ende."""
+    loud = np.flatnonzero(np.abs(audio) > threshold)
+    return (loud[-1] - loud[0] + 1) / sr if loud.size else 0.0
+
+
+def measure_wpm(text: str, audio: np.ndarray, sr: int) -> Optional[float]:
+    words, secs = count_words(text), speech_seconds(audio, sr)
+    return words / secs * 60.0 if words and secs > 0.2 else None
+
+
+def time_stretch(x: np.ndarray, factor: float, sr: int) -> np.ndarray:
+    """WSOLA: factor > 1 schneller, < 1 langsamer; Tonhöhe bleibt."""
+    if x.size == 0 or abs(factor - 1.0) < 0.01:
+        return x
+    n = int(sr * 0.03) & ~1
+    hs = n // 2
+    ha = hs * factor
+    tol = int(sr * 0.008)
+    pad = n + tol
+    xp = np.concatenate([np.zeros(pad, np.float32), x.astype(np.float32), np.zeros(pad + n + 2 * tol, np.float32)])
+    win = np.hanning(n).astype(np.float32)
+    frames = int((len(x) + 2 * pad) / ha)
+    y = np.zeros(frames * hs + n, np.float32)
+    w = np.zeros_like(y)
+    prev = None
+    for k in range(frames):
+        ideal = int(round(k * ha))
+        if prev is None:
+            pos = ideal
+        else:
+            lo = max(ideal - tol, 0)
+            target = xp[prev + hs:prev + hs + n]
+            region = xp[lo:ideal + tol + n]
+            if len(region) < n or len(target) < n:
+                break
+            pos = lo + 2 * int(np.argmax(np.correlate(region[::2], target[::2], "valid")))
+        seg = xp[pos:pos + n]
+        if len(seg) < n:
+            break
+        y[k * hs:k * hs + n] += seg * win
+        w[k * hs:k * hs + n] += win
+        prev = pos
+    y = np.where(w > 1e-3, y / np.maximum(w, 1e-3), 0.0)
+    start = int(round(pad / factor))
+    return y[start:start + int(round(len(x) / factor))].astype(np.float32)
+
+
+def tempo_factor(text: str, audio: np.ndarray, sr: int, wpm: Optional[float], tempo: Optional[float]) -> tuple:
+    """(Faktor, gemessene WPM). wpm = Ziel-Wörter/Minute (misst das Ergebnis), tempo = fester Faktor."""
+    natural = measure_wpm(text, audio, sr)
+    factor = 1.0
+    if wpm:
+        if not WPM_MIN <= wpm <= WPM_MAX:
+            raise ValueError(f"wpm bitte zwischen {WPM_MIN} und {WPM_MAX}")
+        if natural:
+            factor = wpm / natural
+    if tempo:
+        if not TEMPO_MIN <= tempo <= TEMPO_MAX:
+            raise ValueError(f"tempo bitte zwischen {TEMPO_MIN} und {TEMPO_MAX}")
+        factor *= tempo
+    return min(TEMPO_MAX, max(TEMPO_MIN, factor)), natural
+
+
 # ---------------------------------------------------------------- Anfrage
 
 class SpeechRequest(BaseModel):
@@ -120,6 +196,8 @@ class SpeechRequest(BaseModel):
     seed: Optional[int] = None
     temperature: Optional[float] = None
     gap: Optional[float] = None
+    wpm: Optional[float] = None  # Ziel-Sprechtempo in Wörtern pro Minute (gemessen, dann gestreckt)
+    tempo: Optional[float] = None  # fester Streckfaktor 0.5–2.0 (1.1 = 10 % schneller)
 
 
 class Engine:
@@ -261,6 +339,7 @@ def build_app(s: argparse.Namespace, engine: Engine) -> FastAPI:
                 "openai_aliases": OPENAI_VOICES, "default_voice": engine.default_voice,
                 "languages": {k: v["name"] for k, v in c.languages.items()}, "default_lang": engine.default_lang,
                 "styles": list(c.styles), "paces": list(c.paces), "tags": c.tags,
+                "tempo": {"wpm": [WPM_MIN, WPM_MAX], "faktor": [TEMPO_MIN, TEMPO_MAX]},
                 "formats": list(MIME), "default_format": s.format, "auth": bool(s.api_key)}
 
     @app.post("/v1/audio/speech", dependencies=[Depends(auth)])
@@ -268,9 +347,15 @@ def build_app(s: argparse.Namespace, engine: Engine) -> FastAPI:
         fmt = (r.response_format or s.format).lower()
         if fmt not in MIME:
             raise HTTPException(400, f"response_format '{fmt}' nicht unterstützt; {', '.join(MIME)}")
+        headers = {}
         try:
             audio = engine.speak(r)
-            data = encode_audio(audio, engine.tts.sample_rate, fmt)
+            sr = engine.tts.sample_rate
+            if r.wpm or r.tempo:
+                factor, natural = tempo_factor(r.input, audio, sr, r.wpm, r.tempo)
+                audio = time_stretch(audio, factor, sr)
+                headers = {"X-Tempo-Faktor": f"{factor:.3f}", "X-WPM-Natur": f"{natural:.0f}" if natural else ""}
+            data = encode_audio(audio, sr, fmt)
         except ValueError as e:
             raise HTTPException(400, str(e))
         except subprocess.CalledProcessError as e:
@@ -280,7 +365,7 @@ def build_app(s: argparse.Namespace, engine: Engine) -> FastAPI:
             raise HTTPException(500, f"{type(e).__name__}: {e}")
         return Response(data, media_type=MIME[fmt],
                         headers={"Content-Disposition": f'inline; filename="speech.{fmt}"',
-                                 "X-Sample-Rate": str(engine.tts.sample_rate)})
+                                 "X-Sample-Rate": str(engine.tts.sample_rate), **headers})
 
     return app
 

@@ -19,7 +19,8 @@ Stimmen, Hörbuch = eine Stimme für alles) stehen in world_meta.
 Hörspiel-Regie (regie.py): Kann ein Server Sprechstile und Geräusch-Tags (Libra-TTS: /v1/audio/voices meldet
 „styles“ und „tags“), legt die KI je Absatz Stil, Stilwechsel und Tags fest; sie gehen als „style“ und im Text an den
 Server (ein Absatz mit Stilwechseln = mehrere Anfragen). Ein Tempo („pace“) wird nie gesetzt. Neue Takes einzelner
-Absätze gehen als „seed“ mit. Stufe je Folge: aus, dezent, lebendig. Der mitgelieferte Libra-Server (libra.py) wird automatisch eingetragen.
+Absätze gehen als „seed“ mit. Sprechtempo je Server (Einstellungen): Wörter pro Minute allgemein und je Sprechstil
+(„tempo_wpm“, „tempo_stile“) gehen als „wpm“ mit – Libra misst und streckt ohne Tonhöhenänderung. Stufe je Folge: aus, dezent, lebendig. Der mitgelieferte Libra-Server (libra.py) wird automatisch eingetragen.
 
 Vertonung: Text je Absatz an Satzgrenzen in Stücke ≤ max_zeichen zerlegen → Server → WAV-Stücke (Zwischenspeicher
 _tts_cache, ein Neustart macht dort weiter) → eine WAV-Datei (mono, 16 bit, Abtastrate des ersten Stücks) → mit
@@ -118,6 +119,7 @@ PAUSE_SEGMENT_SAME = 0.45
 PAUSE_SEGMENT_CHANGE = 0.3
 PAUSE_CHUNK = 0.12
 RETRIES = 2
+WPM_MIN, WPM_MAX = 60, 320
 
 
 class TTSError(RuntimeError):
@@ -205,6 +207,23 @@ def _apply_fields(s: dict, data: dict) -> None:
         s["max_zeichen"] = _int(data["max_zeichen"], 50, 5000, "Maximale Zeichen je Anfrage", DEFAULT_MAX_CHARS)
     if "timeout" in data:
         s["timeout"] = _int(data["timeout"], 10, 3600, "Zeitlimit", DEFAULT_TIMEOUT)
+    if "tempo_wpm" in data:
+        wpm = _int(data["tempo_wpm"], WPM_MIN, WPM_MAX, "Tempo (Wörter/Minute)", 0)
+        if wpm:
+            s["tempo_wpm"] = wpm
+        else:
+            s.pop("tempo_wpm", None)
+    stile = dict(data.get("tempo_stile") or {})
+    stile.update({k.split(":", 1)[1]: v for k, v in data.items() if k.startswith("tempo_stil:")})
+    if stile:
+        current = dict(s.get("tempo_stile") or {})
+        for name, value in stile.items():
+            wpm = _int(value, WPM_MIN, WPM_MAX, f"Tempo „{name}“ (Wörter/Minute)", 0)
+            if wpm:
+                current[str(name)[:40]] = wpm
+            else:
+                current.pop(name, None)
+        s["tempo_stile"] = current
     if data.get("api_key"):
         s["api_key"] = str(data["api_key"]).strip()
     if data.get("api_key_entfernen"):
@@ -557,6 +576,22 @@ def verify(sid: str) -> dict:
         fields["modell"] = models[0]
     _set_state(sid, **fields)
     return {"ok": True, "stimmen": len(voices), "modelle": models, "regie": bool(fields["regie"])}
+
+
+def tempo_wpm(s: dict, style: str | None = None) -> int | None:
+    """Eingestelltes Sprechtempo (Wörter/Minute): je Stil, sonst allgemein, sonst None (natürlich)."""
+    return (s.get("tempo_stile") or {}).get(style or "") or s.get("tempo_wpm") or None
+
+
+def mit_tempo(s: dict, extra: dict | None) -> dict:
+    """Zusatzfelder um „wpm“ ergänzen, wenn der Server Stile kann (Libra) und ein Tempo eingestellt ist."""
+    extra = dict(extra or {})
+    if not s.get("regie") or s.get("typ") != "openai" or s.get("preset") == "openai":
+        return extra
+    wpm = tempo_wpm(s, extra.get("style"))
+    if wpm:
+        extra["wpm"] = wpm
+    return extra
 
 
 def _voice_info(s: dict, voice: str) -> dict:
@@ -972,7 +1007,8 @@ def speak_single(segments: list, ref: str, target: Path, words: list | None = No
             if writer is not None and n:
                 writer.writeframes(bytes(2 * int(rate * PAUSE_SEGMENT_SAME)))
             for index, chunk in enumerate(chunks):
-                src, samples = decode_wav(_cached_chunk(cache, server, chunk, voice, language, speak))
+                src, samples = decode_wav(_cached_chunk(cache, server, chunk, voice, language, speak,
+                                                        mit_tempo(server, None) or None))
                 if writer is None:
                     rate = src
                     writer = wave.open(str(partial), "wb")
@@ -1012,6 +1048,7 @@ def _segment_pieces(s: dict, parts: list, words: list, seg: dict | None = None, 
             server = by_id[voice["server"]]
             if server is not s:
                 text, extra = regie.fuer_server(text, extra, server)
+        extra = mit_tempo(server, extra)
         limit = int(server.get("max_zeichen") or DEFAULT_MAX_CHARS)
         chunks = chunk_text(audio.apply_lexicon(regie.schuetzen(text), words, server.get("typ") in SSML_TYPES), limit)
         out.append(([regie.zurueck(c) for c in chunks if c.strip()], extra, owner))
@@ -1121,6 +1158,11 @@ def segment_take(conn: sqlite3.Connection, slug: str, episode_id: int, nr: int, 
 
 _RUNNING: set = set()
 _RUNNING_LOCK = threading.Lock()
+
+
+def is_rendering_any(slug: str) -> bool:
+    with _RUNNING_LOCK:
+        return any(s == slug for s, _ in _RUNNING)
 
 
 def is_rendering(slug: str, episode_id: int) -> bool:

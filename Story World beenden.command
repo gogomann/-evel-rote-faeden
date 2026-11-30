@@ -4,6 +4,14 @@
 # Der MCP-Server für Claude (story_world_mcp.py) bleibt bewusst unangetastet.
 PORT=8765
 
+# Erst sauber beenden lassen: Story World verschlüsselt dabei Welten mit Passwort (kann bei viel Audio dauern)
+if lsof -ti tcp:$PORT >/dev/null 2>&1; then
+  echo "Story World wird beendet (Welten mit Passwort werden gesperrt) …"
+  curl -s -X POST -H "X-Story-World: 1" -H "Content-Type: application/json" -d '{}' --max-time 900 \
+    "http://127.0.0.1:$PORT/api/beenden" >/dev/null 2>&1
+  sleep 1
+fi
+
 pids=$( { lsof -ti tcp:$PORT 2>/dev/null; pgrep -f -- "-m story_world( |$)" 2>/dev/null;
           pgrep -f -- "libra-tts/server.py" 2>/dev/null; } | sort -u )
 
