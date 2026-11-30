@@ -13,6 +13,7 @@ import json
 import re
 import sqlite3
 import difflib
+import threading
 import time
 
 from . import genres, kontext, llm, pdf, profiles, providers, quality, retrieval, runs, service, stilprofil, stimmen, timeline, vorlage
@@ -419,14 +420,27 @@ def _ask(run: runs.Run, messages: list, task: str, json_mode: bool, low: int, hi
     return text
 
 
+_CODE_FIXES = threading.local()  # Reparaturen, die eine Prüfung (validate) selbst vornimmt – für das Protokoll
+
+
+def _fix_note(text: str) -> None:
+    notes = getattr(_CODE_FIXES, "notes", None)
+    if notes is not None:
+        notes.append(text)
+
+
 def _parse_json(run, text: str, task: str, label: str, validate) -> tuple:
     """(Daten, Fehler). Formfehler repariert der Code selbst – das wird protokolliert."""
     notes = []
+    _CODE_FIXES.notes = []
     try:
         data = llm._extract_json(text, notes)
         errors = validate(data)
     except llm.LLMError as exc:
         return None, [str(exc)], False
+    finally:
+        notes += _CODE_FIXES.notes or []
+        _CODE_FIXES.notes = None
     if notes and not errors:
         run.step(f"{label}: JSON automatisch repariert ({'; '.join(notes)})", None, "warnung")
         _ev(run, _phase(task), "korrektur", f"{label}: JSON automatisch repariert",
@@ -653,7 +667,7 @@ def _validate_plan(plan: dict) -> list:
         errors.append("einstieg braucht figur, gefuehl und lage (wer, wie es ihr geht, warum)")
     prep = plan.get("vorbereitung") or []
     if prep:
-        errors += service.validate_payload({"operationen": prep})
+        errors += [f"vorbereitung {e}" for e in service.validate_payload({"operationen": prep})]
     refs = {str(op.get("ref")) for op in prep if isinstance(op, dict) and op.get("ref")}
     if isinstance(strang, dict) and strang.get("ref") and str(strang["ref"]) not in refs:
         errors.append(f"strang-ref {strang['ref']} wird in vorbereitung nicht angelegt")
@@ -782,7 +796,8 @@ def settle_figures(conn, run, plan: dict) -> None:
 
 
 def _repair_plan(plan) -> None:
-    """Formfehler im Plan, die der Code selbst richten kann: Teile der Kapitel (erstes = anfang, letztes = ende)."""
+    """Formfehler im Plan, die der Code selbst richten kann: Teile der Kapitel (erstes = anfang, letztes = ende);
+    legt die Vorbereitung den neuen Strang des Plans ohne (alle) Pflichtfelder an, kommen sie aus dem Plan selbst."""
     chapters = [k for k in plan.get("kapitel") or [] if isinstance(k, dict)] if isinstance(plan, dict) else []
     if len(chapters) == 1:
         chapters[0]["teil"] = "ganz"
@@ -790,6 +805,34 @@ def _repair_plan(plan) -> None:
         chapters[0]["teil"], chapters[-1]["teil"] = "anfang", "ende"
         for k in chapters[1:-1]:
             k["teil"] = "mitte"
+    if isinstance(plan, dict):
+        _repair_thread_op(plan)
+
+
+def _repair_thread_op(plan: dict) -> None:
+    strang = plan.get("strang") if isinstance(plan.get("strang"), dict) else {}
+    ref = strang.get("ref")
+    if not ref:
+        return
+    op = next((o for o in plan.get("vorbereitung") or [] if isinstance(o, dict) and o.get("tabelle") == "threads"
+               and o.get("aktion", "anlegen") == "anlegen" and service._key(o.get("ref")) == service._key(ref)), None)
+    if op is None:
+        return
+    felder = op.get("felder") if isinstance(op.get("felder"), dict) else {}
+    start = plan.get("welt_start")
+    defaults = {"title": str(plan.get("titel") or "").strip() or str(ref), "status": "aktiv",
+                "world_time_cursor": start if isinstance(start, (int, float)) and not isinstance(start, bool) else None,
+                "genre_id": plan.get("genre_id") if isinstance(plan.get("genre_id"), int) else None}
+    if not felder.get("massstab"):
+        defaults["level"] = "mikro"  # eine Geschichte um wenige Figuren; mit Maßstab leitet der Code die Ebene ab
+    added = [k for k, v in defaults.items() if v is not None and service._empty(felder.get(k))]
+    if not added:
+        return
+    for key in added:
+        felder[key] = defaults[key]
+    op["felder"] = felder
+    op.setdefault("aktion", "anlegen")
+    _fix_note(f"Strang „{ref}“: fehlende Felder aus dem Plan ergänzt ({', '.join(added)})")
 
 
 def plan_check(conn, plan) -> list:

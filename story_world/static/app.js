@@ -1095,6 +1095,7 @@ VIEWS.mensch = async (el) => {
 const bar = (status, progress, small) => `<div class="bar ${status} ${small ? "small" : ""}"><span style="width:${status === "laeuft" ? Math.max(progress, 4) : progress}%"></span></div>`;
 const fmtSec = (s) => (s == null ? "" : s < 60 ? `${s.toFixed ? s.toFixed(1) : s} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`);
 const QJOB = (j) => j.art === "Prüfstand" || j.art === "Modellvergleich";  // app-weit, nicht an eine Welt gebunden
+const SYSJOB = (j) => !j.welt && !QJOB(j);  // Programm-Aufträge ohne Welt: Lokale KI, Libra-TTS …
 const stopBtn = (jobId, stoppt) => (jobId ? `<button class="ghost small" data-stop="${esc(jobId)}" ${stoppt ? "disabled" : ""}
   title="Auftrag abbrechen – Bisheriges bleibt im Protokoll">${stoppt ? "wird gestoppt …" : "■ Stoppen"}</button>` : "");
 function bindStop(el) {
@@ -1397,12 +1398,20 @@ VIEWS.laeufe = async (el) => {
   if (S.runId) return runDetail(el, S.runId);
   const [{ laeufe }, { jobs }] = await Promise.all([api(W("/runs")), api("/api/jobs").catch(() => ({ jobs: [] }))]);
   const qjobs = jobs.filter(QJOB);
+  const sjobs = jobs.filter(SYSJOB);
   el.innerHTML = `<h2>KI-Läufe</h2><p class="muted">Jeder Auftrag an die KI mit Fortschritt, Weg und Ergebnis – dauerhaft gespeichert.</p>
     <div class="card">${laeufe.length ? `<table><tr><th>Start (UTC)</th><th>Art</th><th>Ziel</th><th>Status</th><th style="width:28%">Fortschritt</th><th>Modell</th><th></th></tr>
     ${laeufe.map((r) => `<tr class="click" data-run="${r.id}"><td class="small">${esc(r.started_at)}</td><td>${esc(r.art)}</td>
       <td>${esc(r.ziel || "")}</td><td>${chip(r.status)}</td>
       <td>${bar(r.status, r.progress, true)}<div class="small muted">${r.status === "laeuft" ? esc(r.phase || "") : fmtSec(r.duration)}</div></td>
       <td class="small">${esc(r.model || "")}</td><td>${r.status === "laeuft" ? stopBtn(r.job_id, r.stoppt) : ""}</td></tr>`).join("")}</table>` : '<div class="empty">Noch keine KI-Läufe.</div>'}</div>
+    <h3>Programm-Aufträge – Lokale KI, TTS-Server …</h3>
+    <div class="card">${sjobs.length ? `<table><tr><th>Start</th><th>Art</th><th>Ziel</th><th>Status</th><th style="width:28%">Fortschritt</th></tr>
+    ${sjobs.map((j) => `<tr${j.bereich === "lokalki" ? ' class="click" data-lokal="1"' : ""}><td class="small">${esc(j.start)}</td><td>${esc(j.art)}</td>
+      <td>${esc(j.ziel || "")}</td><td>${chip(j.status)}</td>
+      <td>${bar(j.status, j.status === "fertig" ? 100 : j.progress || 0, true)}<div class="small muted">${esc(j.status === "laeuft" ? j.phase || "" : j.meldung || "")}</div></td></tr>`).join("")}</table>`
+      : '<div class="empty">Seit dem Start von Story World keine Programm-Aufträge.</div>'}
+      <p class="small muted">Gilt für alle Welten. Modelle und Programm: <a href="#" id="l-lokal">Lokale KI →</a></p></div>
     <h3>Qualität der Modelle – Prüfstand &amp; Vergleiche</h3>
     <div class="card">${qjobs.length ? `<table><tr><th>Start</th><th>Art</th><th>Ziel</th><th>Status</th><th style="width:28%">Fortschritt</th><th></th></tr>
     ${qjobs.map((j) => `<tr class="${j.serie ? "click" : ""}" data-serie="${esc(j.serie || "")}"><td class="small">${esc(j.start)}</td><td>${esc(j.art)}</td>
@@ -1414,8 +1423,10 @@ VIEWS.laeufe = async (el) => {
   el.querySelectorAll("[data-run]").forEach((tr) => (tr.onclick = () => { S.runId = Number(tr.dataset.run); render(); }));
   el.querySelectorAll("[data-serie]").forEach((tr) => tr.dataset.serie && (tr.onclick = () => showSeries(tr.dataset.serie)));
   $("#l-q").onclick = (e) => { e.preventDefault(); openSettings("qualitaet"); };
+  $("#l-lokal").onclick = (e) => { e.preventDefault(); openSettings("lokal"); };
+  el.querySelectorAll("[data-lokal]").forEach((tr) => (tr.onclick = () => openSettings("lokal")));
   bindStop(el);
-  if (laeufe.some((r) => r.status === "laeuft") || qjobs.some((j) => j.status === "laeuft"))
+  if (laeufe.some((r) => r.status === "laeuft") || qjobs.some((j) => j.status === "laeuft") || sjobs.some((j) => j.status === "laeuft"))
     scheduleRefresh(() => S.view === "laeufe" && !S.runId && !$("#modal-box").innerHTML && render());
 };
 
@@ -1440,13 +1451,7 @@ async function runDetail(el, id) {
     <div class="card stack"><h3>Auftrag (Frage an die KI)</h3><pre class="code">${esc(r.auftrag || "")}</pre></div>
     <div class="card stack"><h3>Weg</h3><div id="r-steps">${stepsHtml(r.steps)}</div></div>
     <div class="card stack" id="r-result">${resultHtml(r, v)}</div>
-    ${(r.aufrufe || []).length ? `<details class="card" ${S.expert ? "open" : ""}><summary>KI-Aufrufe (${r.aufrufe.length}) – einzeln mit anderen Modellen vergleichen</summary>
-      <table class="qtable"><tr><th>Schritt</th><th>Modell</th><th>Prompt</th><th>Antwort</th><th>Dauer</th><th></th></tr>
-      ${r.aufrufe.map((c) => `<tr><td>${esc(c.step || c.task)}${c.ok ? "" : ` <span class="chip st-fehler" title="${esc(c.error || "")}">Fehler</span>`}</td>
-        <td class="small">${esc(c.model || "")}</td><td class="small">${fmtVal("", c.prompt_chars)}</td><td class="small">${fmtVal("", c.response_chars)}</td>
-        <td class="small">${c.seconds != null ? fmtSec(c.seconds) : ""}</td>
-        <td>${c.ok ? `<button class="ghost" data-cmp="${c.id}">Vergleichen</button>` : ""}</td></tr>`).join("")}</table>
-      <p class="small muted">Messwerte sind immer sichtbar; Antworttexte der Modelle nur mit Backstage.</p></details>` : ""}
+    <div class="card stack" id="r-calls">${callsHtml(r.aufrufe || [])}</div>
     ${S.reveal ? `<div class="card stack"><h3>${r.status === "laeuft" ? "Antwort der KI – live" : "Rohantwort der KI"}</h3>
         <pre class="live" id="r-live">${esc(r.status === "laeuft" ? r.live_text || "…" : r.response || "(keine)")}</pre></div>
       <details class="card"><summary>Vollständiger Prompt (System + Kontext)</summary>${(r.prompt || []).map((m) =>
@@ -1454,11 +1459,90 @@ async function runDetail(el, id) {
       : `<div class="card small muted">🔒 Live-Antwort, Rohantwort und vollständiger Prompt können Geheimnisse enthalten –
          sichtbar nur mit „Backstage“ (oben rechts).</div>`}</div>`;
   $("#r-back").onclick = () => { S.runId = null; render(); };
-  el.querySelectorAll("[data-cmp]").forEach((b) => (b.onclick = () => compareDialog(r.aufrufe.find((c) => String(c.id) === b.dataset.cmp))));
+  bindCalls($("#r-calls"), r.aufrufe || []);
   bindResult();
   bindTrace();
   bindStop(el);
   if (r.status === "laeuft") scheduleRefresh(() => liveUpdate(id));
+}
+
+// ------------------------------------------------------------ KI-Aufrufe eines Laufs: gesendet und zurückgekommen
+
+const CALL_ROLLE = { system: "Gesendet · Rolle & Regeln (System)", user: "Gesendet · Frage (Kontext + Aufgabe)",
+  assistant: "Gesendet · vorige Antwort (Korrekturrunde)" };
+const localTime = (utc) => { const d = new Date(String(utc || "").replace(" ", "T") + "Z"); return isNaN(d) ? "" : d.toLocaleTimeString("de-DE"); };
+const sekunden = (n) => (n == null ? "–" : `${String(Math.round(n * 10) / 10).replace(".", ",")} s`);
+
+function callsHtml(calls) {
+  if (!calls.length) return '<h3 style="margin:0">KI-Aufrufe</h3><div class="small muted">Zu diesem Lauf sind keine einzelnen KI-Aufrufe gespeichert.</div>';
+  return `<h3 style="margin:0">KI-Aufrufe (<span id="r-calls-n">${calls.length}</span>) – was gesendet wurde und was zurückkam</h3>
+    ${S.reveal ? "" : '<div class="small muted">🔒 Texte können Geheimnisse enthalten und sind nur ohne Spoilerschutz sichtbar. <button class="ghost small" data-reveal-on>Spoilerschutz aus</button></div>'}
+    ${calls.map(callRow).join("")}`;
+}
+
+function callRow(c) {
+  return `<details class="call" data-call="${c.id}"><summary><span class="call-sum">${esc(c.step || c.task || "")} · <b>${esc(c.model || "")}</b>
+      ${c.ok ? '<span class="chip st-fertig">ok</span>' : `<span class="chip st-fehler" title="${esc(c.error || "")}">Fehler</span>`}
+      <span class="small muted">${esc(localTime(c.created_at))} · ${c.seconds != null ? fmtSec(c.seconds) : ""} · ${fmtVal("", c.prompt_chars)} → ${fmtVal("", c.response_chars)} Zeichen</span></span>
+      ${c.ok ? `<button class="ghost small" data-cmp="${c.id}">Vergleichen</button>` : ""}</summary>
+    <div class="call-body"></div></details>`;
+}
+
+function callBodyHtml(c, texts) {
+  const p = c.parameter || {};
+  const z = p.zeiten || {};
+  const block = (title, text, open) => {
+    texts.push(text || "");
+    return `<details class="msg" ${open ? "open" : ""}><summary><span>${title} · ${fmtVal("", (text || "").length)} Zeichen</span>
+      <button class="ghost small" data-copy="${texts.length - 1}">Kopieren</button></summary><pre class="live qa-pre">${esc(text || "(leer)")}</pre></details>`;
+  };
+  const rest = Object.entries(p).filter(([k]) => !["zeiten", "ende", "adresse", "model"].includes(k))
+    .map(([k, v]) => `${esc(k)} = <b>${esc(typeof v === "object" ? JSON.stringify(v) : String(v))}</b>`).join(" · ");
+  const think = z.erstes_zeichen_s != null && z.erster_antworttext_s != null && c.denken ? z.erster_antworttext_s - z.erstes_zeichen_s : null;
+  const write = z.erster_antworttext_s != null && z.gesamt_s != null ? z.gesamt_s - z.erster_antworttext_s : null;
+  const meta = c.parameter ? `<div class="call-meta">An: <b>${esc(p.adresse || "")}</b>${p.model ? ` · Modell <b>${esc(p.model)}</b>` : ""}${rest ? `<br>Parameter: ${rest}` : ""}
+      ${z.gesamt_s != null ? `<br>Zeiten: bis zum ersten Zeichen (Prompt einlesen) <b>${sekunden(z.erstes_zeichen_s)}</b>
+        ${think != null ? ` · Überlegung <b>${sekunden(think)}</b>` : ""} · Antwort schreiben <b>${sekunden(write)}</b> · gesamt <b>${sekunden(z.gesamt_s)}</b>` : ""}
+      ${p.ende ? ` · Ende-Grund <b>${esc(p.ende)}</b>` : ""}</div>`
+    : '<div class="call-meta">Parameter, Zeiten und Überlegung werden erst ab Version 0.8.6 mitgespeichert.</div>';
+  return `${meta}${c.error ? `<div class="err small">${esc(c.error)}</div>` : ""}
+    ${(c.nachrichten || []).map((m) => block(CALL_ROLLE[m.role] || esc(m.role), m.content, false)).join("")}
+    ${c.denken ? block("Zurück · Überlegung des Modells", c.denken, false) : ""}
+    ${block(c.ok ? "Zurück · Antwort der KI" : "Zurück · Antwort bis zum Abbruch", c.response, true)}`;
+}
+
+async function loadCall(d) {
+  const body = d.querySelector(".call-body");
+  if (body.dataset.loaded) return;
+  if (!S.reveal) {
+    body.innerHTML = '<div class="small muted">🔒 Gesendeter Text und Antwort sind nur ohne Spoilerschutz sichtbar. <button class="ghost small" data-reveal-on>Spoilerschutz aus</button></div>';
+    body.querySelector("[data-reveal-on]").onclick = () => $("#btn-reveal").click();
+    return;
+  }
+  body.innerHTML = '<div class="small muted">Lade …</div>';
+  try {
+    const c = await api(W(`/aufrufe/${d.dataset.call}?voll=1`));
+    const texts = [];
+    body.innerHTML = callBodyHtml(c, texts);
+    body.dataset.loaded = "1";
+    body.querySelectorAll("[data-copy]").forEach((b) => (b.onclick = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      navigator.clipboard.writeText(texts[Number(b.dataset.copy)]).then(() => toast("Kopiert.", "ok"), () => toast("Kopieren nicht möglich.", "bad"));
+    }));
+  } catch (err) { body.innerHTML = `<div class="err">${esc(err.message || err)}</div>`; }
+}
+
+function bindCalls(box, calls) {
+  if (!box) return;
+  box.querySelectorAll("[data-reveal-on]").forEach((b) => (b.onclick = () => $("#btn-reveal").click()));
+  box.querySelectorAll("details.call:not([data-bound])").forEach((d) => {
+    d.dataset.bound = "1";
+    d.addEventListener("toggle", () => { if (d.open) loadCall(d); });
+  });
+  box.querySelectorAll("[data-cmp]").forEach((b) => (b.onclick = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    compareDialog(calls.find((c) => String(c.id) === b.dataset.cmp));
+  }));
 }
 
 // ------------------------------------------------------------ Nachvollzug eines Laufs
@@ -1588,6 +1672,16 @@ async function liveUpdate(id) {
   $("#r-steps").innerHTML = stepsHtml(r.steps);
   if ($("#r-stop") && !$("#r-stop [data-stop][disabled]")) { $("#r-stop").innerHTML = r.status === "laeuft" ? stopBtn(r.job_id, r.stoppt) : ""; bindStop($("#r-stop")); }
   if ($("#r-stop") && r.status !== "laeuft") $("#r-stop").innerHTML = "";
+  const callBox = $("#r-calls");
+  if (callBox && (r.aufrufe || []).length !== callBox.querySelectorAll("details.call").length) {
+    const shown = new Set([...callBox.querySelectorAll("details.call")].map((d) => d.dataset.call));
+    if (!shown.size) callBox.innerHTML = callsHtml(r.aufrufe);
+    else {
+      r.aufrufe.filter((c) => !shown.has(String(c.id))).forEach((c) => callBox.insertAdjacentHTML("beforeend", callRow(c)));
+      if ($("#r-calls-n")) $("#r-calls-n").textContent = r.aufrufe.length;
+    }
+    bindCalls(callBox, r.aufrufe);
+  }
   const reading = [...document.querySelectorAll("#r-trace .qa")].some((q) => q.innerHTML.trim());
   if ($("#r-trace") && !reading) { $("#r-trace").innerHTML = traceHtml(r.nachvollzug, r.status); bindTrace(); }
   const live = $("#r-live");
@@ -1978,25 +2072,30 @@ VIEWS.einstellungen = async (el) => {
 // ---- Lokale KI (mitgeliefert: llama.cpp + Modelle aus dem Katalog, alles in zusatz/llm)
 const ROLLEN_TXT = { funktion: "Funktionsmodell", text: "Textmodell" };
 let lokalTimer = null;
+const lokalJobs = (jobs) => jobs.filter((j) => j.bereich === "lokalki" && j.status === "laeuft");
+const lokalDlHtml = (dl) => (dl ? `<b>Download:</b> ${esc(dl.datei)} – ${(dl.geladen / 1e9).toFixed(2).replace(".", ",")} von ${(dl.gesamt / 1e9).toFixed(2).replace(".", ",")} GB${
+  dl.gesamt ? ` (${Math.floor((100 * dl.geladen) / dl.gesamt)} %)` : ""}` : "");
 SUB.lokal = async (el) => {
-  const [st, set] = await Promise.all([api("/api/lokalki"), api("/api/settings")]);
+  const [st, set, { jobs }] = await Promise.all([api("/api/lokalki"), api("/api/settings"), api("/api/jobs").catch(() => ({ jobs: [] }))]);
   const gb = (n) => (n == null ? "?" : String(n).replace(".", ",")) + " GB";
   const dl = st.download;
   const rows = st.modelle.map((m) => `<tr>
       <td><b>${esc(m.name)}</b>${m.eigen ? ' <span class="chip">selbst hinzugefügt</span>' : ""}${m.unzensiert ? ' <span class="chip st-offen">unzensiert</span>' : ""}
         ${m.status === "empfohlen" ? ' <span class="chip st-fertig">empfohlen</span>' : m.status === "zurueckgezogen" || m.status === "veraltet" ? ` <span class="chip st-fehler">${esc(m.status)}</span>` : ""}
         <div class="small muted">${esc(m.info || "")}</div>
-        <div class="small muted">${esc(m.repo)} · ${esc(m.lizenz || "")} · ab ${esc(m.ram_gb || "?")} GB Arbeitsspeicher</div></td>
+        <div class="small muted">${m.repo ? esc(m.repo) : `lokale Datei <code>${esc(m.datei)}</code>`}${m.lizenz ? ` · ${esc(m.lizenz)}` : ""} · ab ${esc(m.ram_gb || "?")} GB Arbeitsspeicher</div></td>
       <td>${ROLLEN_TXT[m.rolle] || esc(m.rolle)}</td><td>${gb(m.groesse_gb)}</td>
       <td>${m.vorhanden ? `<span class="chip st-fertig">geladen</span>${m.laeuft.length ? ' <span class="chip st-fertig">läuft</span>' : ""}`
-        : `<button class="primary" data-laden="${esc(m.id)}">Laden</button>`}</td>
+        : m.repo ? `<button class="primary" data-laden="${esc(m.id)}">Laden</button>` : '<span class="chip st-fehler">Datei fehlt</span>'}</td>
       <td>${m.vorhanden ? `<button class="ghost" data-beiseite="${esc(m.id)}" title="Datei nach zusatz/llm/models/_old">beiseitelegen</button>` : ""}</td></tr>`).join("");
   const rolleBox = (r) => {
-    const choices = st.modelle.filter((m) => m.vorhanden && m.rolle === r);
+    // Jedes geladene Modell darf jede Rolle übernehmen; die vorgesehenen stehen oben.
+    const choices = st.modelle.filter((m) => m.vorhanden).sort((a, b) => (a.rolle === r ? 0 : 1) - (b.rolle === r ? 0 : 1));
     return `<div class="field"><label>${ROLLEN_TXT[r]} ${st.laeuft[r] ? '<span class="chip st-fertig">läuft</span>' : '<span class="chip st-offen">aus</span>'}
       <span class="small muted" style="text-transform:none;letter-spacing:0">Port ${esc(st.ports[r])} · http://127.0.0.1:${esc(st.ports[r])}/v1</span></label>
       <div class="row" style="flex-wrap:nowrap"><select data-rolle="${r}"><option value="">– keins –</option>
-        ${choices.map((m) => `<option value="${esc(m.id)}" ${st.rollen[r] === m.id ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
+        ${choices.map((m) => `<option value="${esc(m.id)}" ${st.rollen[r] === m.id ? "selected" : ""}>${esc(m.name)}${m.rolle !== r
+          ? ` (vorgesehen als ${ROLLEN_TXT[m.rolle] || esc(m.rolle)})` : ""}</option>`).join("")}</select>
         <input type="number" min="2048" max="262144" step="1024" data-kontext="${r}" value="${esc(st.kontext[r] || 16384)}" title="Kontextfenster (Token)" style="max-width:110px">
         <button class="ghost" data-start="${r}" ${st.rollen[r] ? "" : "disabled"}>Starten</button>
         <button class="ghost" data-stop="${r}">Stoppen</button></div></div>`;
@@ -2015,9 +2114,10 @@ SUB.lokal = async (el) => {
         <span class="small muted">System: ${esc(st.plattform)} · Arbeitsspeicher: ${esc(st.arbeitsspeicher_gb ?? "?")} GB ·
         ${st.beide_gleichzeitig ? "beide Modelle können gleichzeitig laufen" : "zu wenig Speicher für beide: es läuft immer nur das gerade gebrauchte"}</span></div></div>
     <div class="card stack"><h3 style="margin:0">Modelle (Katalog vom ${esc(st.katalog_stand || "?")})</h3>
-      ${dl ? `<div class="small"><b>Download:</b> ${esc(dl.datei)} – ${(dl.geladen / 1e9).toFixed(2).replace(".", ",")} von ${(dl.gesamt / 1e9).toFixed(2).replace(".", ",")} GB</div>` : ""}
+      <div class="small" id="lk-dl">${lokalDlHtml(dl)}</div>
       <table><tr><th>Modell</th><th>Rolle</th><th>Größe</th><th></th><th></th></tr>${rows}</table>
-      <div class="row"><button class="ghost" id="lk-kat">Katalog auf GitHub prüfen</button>
+      <div class="row"><button class="ghost" id="lk-ordner" title="zusatz/llm/models neu einlesen – von Hand hineingelegte GGUF-Dateien werden aufgenommen">Modellordner neu einlesen</button>
+        <button class="ghost" id="lk-kat">Katalog auf GitHub prüfen</button>
         <span class="small muted">Alles liegt in <code>zusatz/llm/</code> – mit dem Programmordner per ZIP auf einen anderen Rechner mitnehmbar. Updates ersetzen nie Programm oder Modelle.</span></div></div>
     <div class="card stack"><h3 style="margin:0">Modell von Hugging Face hinzufügen</h3>
       <div class="row" style="flex-wrap:nowrap"><input id="hf-url" placeholder="Adresse einfügen, z. B. https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF">
@@ -2026,7 +2126,8 @@ SUB.lokal = async (el) => {
       <div class="small muted">Einfach die Adresse der Modellseite kopieren. Story World zeigt die GGUF-Dateien, schlägt eine passende Größe vor
         (Funktionsmodell bis 3,5 GB, Textmodell bis 6 GB), lädt sie mit Prüfsumme nach <code>zusatz/llm/models</code> und trägt sie ein.</div></div>
     <div class="card stack"><h3 style="margin:0">Rollen</h3>
-      <p class="small muted">Funktionsmodell: Thema, Planer, Prüfer, Archivar, Bewerter, Regie, Weltenbau … · Textmodell: Autor und Lektor.</p>
+      <p class="small muted">Funktionsmodell: Thema, Planer, Prüfer, Archivar, Bewerter, Regie, Weltenbau … · Textmodell: Autor und Lektor.
+        Jedes geladene Modell kann jede Rolle übernehmen.</p>
       ${rolleBox("funktion")}${rolleBox("text")}
       <div class="row"><button class="ghost" id="lk-rollen">Rollen speichern</button>
         <button class="ki" id="lk-aufg">Aufgaben lokal zuordnen</button>
@@ -2051,12 +2152,45 @@ SUB.lokal = async (el) => {
   }).catch(() => {});
   $("#lk-nur").onchange = () => guard(async () => { await api("/api/settings/nur-lokal", { method: "PUT", body: { an: $("#lk-nur").checked } }); toast($("#lk-nur").checked ? "Nur lokal ist an." : "Nur lokal ist aus.", "ok"); });
   const job = (path) => guard(async () => { await api(path, { method: "POST", body: {} }); toast("Gestartet – Fortschritt oben bei den Aufträgen."); pollJobs(); watch(); });
-  const watch = () => { clearTimeout(lokalTimer); lokalTimer = setTimeout(() => { if (S.view === "einstellungen" && S.sub === "lokal") render(); }, 4000); };
-  if (dl || S.jobsRunning) watch();
+  // Während Aufträge der lokalen KI laufen: nur die Download-Zeile aktualisieren; neu aufgebaut wird einmal am Ende.
+  const here = () => S.view === "einstellungen" && S.sub === "lokal";
+  const watch = () => {
+    clearTimeout(lokalTimer);
+    lokalTimer = setTimeout(async () => {
+      if (!here()) return;
+      const [s2, { jobs: j2 }] = await Promise.all([api("/api/lokalki").catch(() => null), api("/api/jobs").catch(() => ({ jobs: [] }))]);
+      if (!here()) return;
+      const box = $("#lk-dl");
+      if (box && s2) box.innerHTML = lokalDlHtml(s2.download);
+      if (lokalJobs(j2).length || (s2 && s2.download)) watch(); else render();
+    }, 2000);
+  };
+  if (dl || lokalJobs(jobs).length) watch();
+  $("#lk-ordner").onclick = () => guard(async () => {
+    const r = await api("/api/lokalki/ordner", { method: "POST", body: {} });
+    const namen = (ms) => ms.map((m) => `${m.name} (${ROLLEN_TXT[m.rolle] || m.rolle})`).join(", ");
+    const teile = [r.neu.length ? `Neu: ${namen(r.neu)}` : "", r.wiederhergestellt.length ? `Wieder da: ${namen(r.wiederhergestellt)}` : "",
+      r.entfernt.length ? `Aus der Liste genommen (Datei fehlt, Eintrag liegt in zusatz/llm/_old): ${r.entfernt.map((m) => m.name).join(", ")}` : ""].filter(Boolean);
+    toast(teile.length ? teile.join(" · ") : "Modellordner eingelesen – Liste stimmt bereits.", "ok");
+    render();
+  });
   $("#lk-prog").onclick = () => job("/api/lokalki/programm");
   el.querySelectorAll("[data-laden]").forEach((b) => (b.onclick = () => job(`/api/lokalki/modelle/${b.dataset.laden}/laden`)));
   el.querySelectorAll("[data-beiseite]").forEach((b) => (b.onclick = () => guard(async () => { await api(`/api/lokalki/modelle/${b.dataset.beiseite}/beiseite`, { method: "POST", body: {} }); render(); })));
-  el.querySelectorAll("[data-start]").forEach((b) => (b.onclick = () => guard(async () => { await api("/api/lokalki/starten", { method: "POST", body: { rolle: b.dataset.start } }); toast("Wird gestartet …"); pollJobs(); watch(); })));
+  // Starten nimmt das Modell, das gerade in der Auswahl steht (vorher wird es als Rolle gespeichert).
+  const wahl = (r) => ({ modell: el.querySelector(`[data-rolle="${r}"]`).value, kontext: Number(el.querySelector(`[data-kontext="${r}"]`).value) });
+  el.querySelectorAll("[data-rolle]").forEach((s) => (s.onchange = () => { el.querySelector(`[data-start="${s.dataset.rolle}"]`).disabled = !s.value; }));
+  el.querySelectorAll("[data-start]").forEach((b) => (b.onclick = () => guard(async () => {
+    const r = b.dataset.start, w = wahl(r);
+    if (!w.modell) return;
+    if (w.modell !== (st.rollen[r] || "") || w.kontext !== Number(st.kontext[r] || 16384)) {
+      await api("/api/lokalki/rollen", { method: "PUT", body: { rolle: r, modell: w.modell, kontext: w.kontext } });
+      st.rollen[r] = w.modell; st.kontext[r] = w.kontext;
+    }
+    const name = (st.modelle.find((m) => m.id === w.modell) || {}).name || w.modell;
+    await api("/api/lokalki/starten", { method: "POST", body: { rolle: r } });
+    toast(`${name} wird als ${ROLLEN_TXT[r]} gestartet …`); pollJobs(); watch();
+  })));
   el.querySelectorAll("[data-stop]").forEach((b) => (b.onclick = () => guard(async () => { await api("/api/lokalki/stoppen", { method: "POST", body: { rolle: b.dataset.stop } }); render(); })));
   $("#hf-zeigen").onclick = () => guard(async () => {
     const url = $("#hf-url").value.trim();
@@ -2562,7 +2696,12 @@ SUB.aufgaben = async (el) => {
   if ($("#copy-all")) $("#copy-all").onclick = () => guard(() =>
     copyStandard(st.tasks.map((t) => t.id).filter((id) => id !== "standard")));
   el.querySelectorAll(".slot").forEach((s) => {
-    $(".s-prov", s).onchange = (e) => { const m = $(".s-model", s); m.setAttribute("list", `dl-${e.target.value}`); m.value = ""; m.focus(); };
+    $(".s-prov", s).onchange = (e) => {  // jede Änderung sofort speichern – ein geleerter Platz bleibt leer
+      const m = $(".s-model", s);
+      m.value = "";
+      if (e.target.value) { m.setAttribute("list", `dl-${e.target.value}`); m.focus(); } else m.removeAttribute("list");
+      save(s.dataset.task);
+    };
     $(".s-model", s).onchange = () => save(s.dataset.task);
   });
   el.querySelectorAll(".t-temp").forEach((i) => (i.onchange = () => guard(async () => {

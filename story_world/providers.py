@@ -407,6 +407,32 @@ def _request(p: dict, method: str, path: str, body: dict | None = None, timeout:
         raise ProviderError("Anbieter hat keine gültige JSON-Antwort geliefert.")
 
 
+_AUFRUF = threading.local()  # Mitschnitt des laufenden KI-Aufrufs für das Protokoll (KI-Läufe → KI-Aufrufe)
+
+
+def _mitschnitt_neu() -> None:
+    _AUFRUF.daten = {}
+
+
+def _merk(**fields) -> None:
+    if getattr(_AUFRUF, "daten", None) is None:
+        _AUFRUF.daten = {}
+    _AUFRUF.daten.update(fields)
+
+
+def mitschnitt() -> dict:
+    """Was zum letzten KI-Aufruf dieses Threads gehört: gesendete Parameter, Überlegung (Reasoning), Teilantwort bei
+    Abbruch, Zeiten (bis zum ersten Zeichen, bis zum ersten Antworttext, gesamt) und Ende-Grund."""
+    return dict(getattr(_AUFRUF, "daten", None) or {})
+
+
+def _parameter_von(p: dict, path: str, body: dict) -> dict:
+    """Alles, was an das Modell ging, außer den Nachrichten selbst (die werden extra gespeichert)."""
+    out = {"adresse": (p.get("base_url") or "").rstrip("/") + path}
+    out.update({k: v for k, v in body.items() if k not in ("messages", "input", "instructions", "system")})
+    return out
+
+
 def _text_of(p: dict, data: dict, info: dict | None = None) -> str:
     info = {} if info is None else info
     try:
@@ -416,7 +442,11 @@ def _text_of(p: dict, data: dict, info: dict | None = None) -> str:
         choice = data["choices"][0]
         message = choice["message"]
         info["finish"] = choice.get("finish_reason")
-        info["reasoning"] = len(message.get("reasoning_content") or message.get("reasoning") or "")
+        thought = message.get("reasoning_content") or message.get("reasoning") or ""
+        info["reasoning"] = len(thought)
+        if isinstance(thought, str) and thought:
+            _merk(denken=thought)
+        _merk(ende=info["finish"])
         return message.get("content") or ""
     except (KeyError, IndexError, TypeError):
         raise ProviderError("Unerwartete Antwortstruktur des Anbieters.")
@@ -496,9 +526,11 @@ class _Watch:
 
 def _stream(p: dict, path: str, body: dict, timeout: int, on_chunk, info: dict | None = None) -> str:
     """Server-Sent Events lesen; liefert der Anbieter kein Streaming, wird die normale Antwort genommen."""
-    response = _open(p, "POST", path, dict(body, stream=True), timeout)
+    started = time.time()
+    first = {}
     parts = []
     watch = _Watch()
+    response = _open(p, "POST", path, dict(body, stream=True), timeout)
     try:
         with response:
             if "text/event-stream" not in response.headers.get("Content-Type", ""):
@@ -516,8 +548,13 @@ def _stream(p: dict, path: str, body: dict, timeout: int, on_chunk, info: dict |
                     continue
                 if isinstance(event, dict) and event.get("error"):
                     raise ProviderError(f"Anbieter meldet einen Fehler im Stream: {str(event['error'])[:300]}")
-                watch.add("denken", _note(p, event, info))
+                thought = _note(p, event, info)
                 piece = _delta_of(p, event)
+                if (thought or piece) and "zeichen" not in first:
+                    first["zeichen"] = round(time.time() - started, 1)
+                if piece and "text" not in first:
+                    first["text"] = round(time.time() - started, 1)
+                watch.add("denken", thought)
                 if piece:
                     parts.append(piece)
                     watch.add("text", piece)
@@ -526,6 +563,14 @@ def _stream(p: dict, path: str, body: dict, timeout: int, on_chunk, info: dict |
         raise ProviderError(f"Verbindung während der Antwort abgebrochen: {exc}")
     except ValueError:
         raise ProviderError("Anbieter hat keine gültige Antwort geliefert.")
+    finally:
+        thoughts = "".join(watch.parts["denken"])
+        if thoughts:
+            _merk(denken=thoughts)
+        if parts:
+            _merk(teilantwort="".join(parts))
+        _merk(zeiten={"erstes_zeichen_s": first.get("zeichen"), "erster_antworttext_s": first.get("text"),
+                      "gesamt_s": round(time.time() - started, 1)}, ende=(info or {}).get("finish"))
     return "".join(parts)
 
 
@@ -830,6 +875,7 @@ def _chat_once(p: dict, model: str, messages: list, json_mode: bool, max_tokens:
     key = (p.get("base_url"), model)
     if p["type"] == "chatgpt":
         body = _responses_body(model, messages, json_mode and "ohne_json_modus" not in _ADAPT.get(("chatgpt", model), ()))
+        _merk(parameter=_parameter_von(p, "/responses", body))
         try:
             return _responses_stream(p, body, timeout, on_chunk)
         except ProviderError as exc:
@@ -839,6 +885,7 @@ def _chat_once(p: dict, model: str, messages: list, json_mode: bool, max_tokens:
                 if log:
                     log("ChatGPT-Abo lehnt den JSON-Modus ab – neuer Versuch ohne", "warnung")
                 body.pop("text")
+                _merk(parameter=_parameter_von(p, "/responses", body))
                 return _responses_stream(p, body, timeout, on_chunk)
             raise
     if p["type"] == "anthropic":
@@ -869,6 +916,7 @@ def _chat_once(p: dict, model: str, messages: list, json_mode: bool, max_tokens:
         body[budget_key] = _BUDGET[key]  # gelernt: dieses Modell braucht mehr Platz zum Nachdenken
 
     def send(b):
+        _AUFRUF.daten = {"parameter": _parameter_von(p, path, b)}  # je Versuch neu: zeigt den zuletzt gesendeten
         info = {}
         text = (_stream(p, path, b, timeout, on_chunk, info) if on_chunk
                 else _text_of(p, _request(p, "POST", path, b, timeout), info))
@@ -952,6 +1000,7 @@ def complete(messages: list, task: str = "standard", json_mode: bool = True, max
         label = f"{provider['name']} · {model}"
         log(f"{number}. Wahl: Anfrage an {label} – warte auf Antwort", "info")
         started = time.time()
+        _mitschnitt_neu()
         try:
             text = _guarded_chat(provider, model, messages, json_mode, max_tokens, temperature, timeout, on_chunk,
                                  lambda t, lvl="info": log(f"{label}: {t}", lvl))

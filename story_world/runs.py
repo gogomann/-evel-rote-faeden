@@ -177,14 +177,25 @@ class Run:
     def recorder(self, step: str, task: str):
         """Rückruf für providers.complete: speichert jeden einzelnen KI-Aufruf (auch gescheiterte) mit Prompt und Antwort."""
         def record(model: str, messages: list, text: str | None, error: str | None, seconds: float) -> None:
+            from . import providers
+            extra = providers.mitschnitt()  # Überlegung, Parameter, Zeiten; bei Abbruch die Teilantwort
+            if text is None:
+                text = extra.get("teilantwort") or None
+            params = dict(extra.get("parameter") or {}, zeiten=extra.get("zeiten"), ende=extra.get("ende"))
             try:
                 raw = json.dumps(messages, ensure_ascii=False)
-                self.last_call_id = _write(
-                       self.path, "INSERT INTO ai_calls (run_id, step, task, model, ok, error, messages, response, "
-                       "prompt_chars, response_chars, seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (self.id, step, task, model, 0 if error else 1, (error or "")[:2000] or None,
-                        zlib.compress(raw.encode("utf-8"), 6), text, sum(len(str(m.get("content", ""))) for m in messages),
-                        len(text or ""), round(seconds, 2)))
+                values = (self.id, step, task, model, 0 if error else 1, (error or "")[:2000] or None,
+                          zlib.compress(raw.encode("utf-8"), 6), text, sum(len(str(m.get("content", ""))) for m in messages),
+                          len(text or ""), round(seconds, 2))
+                try:
+                    self.last_call_id = _write(
+                        self.path, "INSERT INTO ai_calls (run_id, step, task, model, ok, error, messages, response, "
+                        "prompt_chars, response_chars, seconds, denken, parameter) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        values + (extra.get("denken") or None, json.dumps(params, ensure_ascii=False, default=str)))
+                except sqlite3.OperationalError:  # Welt noch ohne Version 22
+                    self.last_call_id = _write(
+                        self.path, "INSERT INTO ai_calls (run_id, step, task, model, ok, error, messages, response, "
+                        "prompt_chars, response_chars, seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
             except sqlite3.Error:
                 pass  # Protokoll darf den Lauf nie gefährden
         return record
@@ -349,6 +360,10 @@ def get_call(conn: sqlite3.Connection, call_id: int) -> dict:
         raise LookupError("KI-Aufruf nicht gefunden.")
     out = dict(row)
     out["messages"] = json.loads(zlib.decompress(out["messages"]).decode("utf-8")) if out.get("messages") else []
+    try:
+        out["parameter"] = json.loads(out["parameter"]) if out.get("parameter") else None
+    except ValueError:
+        out["parameter"] = None
     return out
 
 

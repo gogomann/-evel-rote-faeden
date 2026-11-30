@@ -99,6 +99,40 @@ class ExtractTests(unittest.TestCase):
         with self.assertRaises(llm.LLMError):
             llm._extract_json('{"a": [1, 2')
 
+    def test_fehlende_klammer_am_ende(self):  # echter Fall (Thema, LM Studio): letzte „}“ fehlt
+        notes = []
+        data = llm._extract_json('{"strang": {"neu": "X"}, "beteiligte": {"characters": [8]}, "entree": ["Satz."]', notes)
+        self.assertEqual(data, {"strang": {"neu": "X"}, "beteiligte": {"characters": [8]}, "entree": ["Satz."]})
+        self.assertIn("fehlende Klammer am Ende ergänzt", notes)
+
+    def test_endet_mitten_im_text_nicht_reparierbar(self):
+        with self.assertRaises(llm.LLMError):
+            llm._extract_json('{"a": {"b": 1}, "c": "abgeschnit')
+
+
+class PlanReparaturTests(unittest.TestCase):
+    def test_neuer_strang_ohne_felder(self):  # echter Fall (Planer): Strang per ref angelegt, aber ohne „felder“
+        plan = {"titel": "Die Woche der Stille", "strang": {"id": None, "ref": "mareas_strang"}, "welt_start": 31105.2,
+                "genre_id": 11, "vorbereitung": [{"aktion": "anlegen", "tabelle": "threads", "ref": "mareas_strang"}]}
+        episodes._repair_plan(plan)
+        self.assertEqual(plan["vorbereitung"][0]["felder"], {"title": "Die Woche der Stille", "status": "aktiv",
+                                                             "world_time_cursor": 31105.2, "genre_id": 11, "level": "mikro"})
+
+    def test_vorhandene_felder_bleiben(self):
+        plan = {"titel": "T", "strang": {"ref": "s"}, "welt_start": 5,
+                "vorbereitung": [{"aktion": "anlegen", "tabelle": "threads", "ref": "s",
+                                  "felder": {"title": "Eigener Titel", "massstab": "familie"}}]}
+        episodes._repair_plan(plan)
+        felder = plan["vorbereitung"][0]["felder"]
+        self.assertEqual((felder["title"], felder["world_time_cursor"]), ("Eigener Titel", 5))
+        self.assertNotIn("level", felder)  # mit Maßstab leitet der Code die Ebene ab
+
+    def test_meldung_nennt_pflichtfelder(self):
+        from story_world import service
+        errors = service.validate_payload({"operationen": [{"aktion": "anlegen", "tabelle": "threads", "ref": "x"}]})
+        self.assertEqual(errors, ['Operation 1 (anlegen threads „x“): "felder" fehlt – Pflichtfelder: title, level, '
+                                  'world_time_cursor.'])
+
 
 class CompleteTests(unittest.TestCase):
     def _complete(self, answers, chain=None):

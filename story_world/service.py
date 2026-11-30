@@ -872,7 +872,9 @@ def validate_payload(payload: dict) -> list:
                           + (" (Schlüssel 'tabelle' fehlt)." if table is None else "."))
             continue
         if not isinstance(felder, dict) or not felder:
-            errors.append(f"Operation {i}: keine Felder.")
+            required = [f[0] for f in _entity(table)["fields"] if f[3]]
+            errors.append(f"Operation {i} ({action} {table}{' „' + str(op['ref']) + '“' if op.get('ref') else ''}): "
+                          f"\"felder\" fehlt – Pflichtfelder: {', '.join(required)}.")
             continue
         unknown = set(felder) - set(_field_map(table))
         if unknown:

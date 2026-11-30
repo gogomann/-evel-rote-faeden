@@ -23,6 +23,7 @@ Version 18 = Aussprache-Lexikon: Schreibvarianten, Groß-/Kleinschreibung egal, 
 Version 20 = Genre-Vorlagen nachziehen: neue Vorlagen (z. B. Liebe, Erotik) in bestehende Welten übernehmen;
              gleichnamige vorhandene Genres bleiben unverändert.
 Version 21 = Genre-Vorlagen nachziehen (Grusel für Erwachsene).
+Version 22 = KI-Aufrufe vollständig nachvollziehbar: Überlegung (Reasoning) und gesendete Parameter samt Zeiten je Aufruf.
 
 Vor jeder Schemaänderung einer Datei mit Inhalt wird automatisch eine
 Sicherung per SQLite-Online-Backup angelegt.
@@ -36,7 +37,7 @@ from pathlib import Path
 
 from .database import initialize
 
-LATEST_VERSION = 21
+LATEST_VERSION = 22
 
 # Schemaänderungen bestehender Welten seit Programmstart – für den Hinweis in der Oberfläche nach einem Update.
 REPORTS: list = []
@@ -557,6 +558,14 @@ CREATE TABLE IF NOT EXISTS episode_ratings (
 )""")
 
 
+def _migrate_to_22(connection: sqlite3.Connection) -> None:
+    """KI-Aufrufe: Überlegung (Reasoning) und gesendete Parameter samt Zeiten speichern."""
+    cols = _columns(connection, "ai_calls")
+    for name in ("denken", "parameter"):
+        if cols and name not in cols:
+            connection.execute(f"ALTER TABLE ai_calls ADD COLUMN {name} TEXT")
+
+
 def _sync_genre_presets(connection: sqlite3.Connection) -> None:
     """Fehlende Genre-Vorlagen als System-Genres ergänzen; vorhandene (gleicher Name) werden nicht angetastet.
 
@@ -649,6 +658,8 @@ def migrate(connection: sqlite3.Connection, db_path: Path | None = None) -> dict
             _sync_genre_presets(connection)
         if version < 21:
             _sync_genre_presets(connection)
+        if version < 22:
+            _migrate_to_22(connection)
         connection.execute(f"PRAGMA user_version = {LATEST_VERSION}")
         connection.execute("COMMIT")
     except Exception:

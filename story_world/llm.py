@@ -161,6 +161,28 @@ def einschuebe_task(anzahl: int = 6, hinweis: str = "") -> str:
 _DECODER = json.JSONDecoder(strict=False)  # erlaubt Zeilenumbrüche/Tabs mitten in Texten
 
 
+def _missing_closers(s: str) -> str | None:
+    """Klammern, die am Ende fehlen ("}" bzw. "]"), in der richtigen Reihenfolge. None, wenn der Text mitten in einer
+    Zeichenkette endet oder die Klammern nicht zusammenpassen – dann ist nichts sicher zu ergänzen."""
+    stack, in_string, escaped = [], False, False
+    for ch in s:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if not stack or stack.pop() != ch:
+                return None
+    return None if in_string or not stack else "".join(reversed(stack))
+
+
 def _repair_json(s: str) -> tuple:
     """Stufe 1 der Reparatur (Code, ohne KI): typische Formfehler lokaler Modelle beheben.
     Gibt (Objekt, Liste der Korrekturen) oder (None, Korrekturen), wenn es nicht sicher zu reparieren ist."""
@@ -170,6 +192,13 @@ def _repair_json(s: str) -> tuple:
             data, stop = _DECODER.raw_decode(s)
         except json.JSONDecodeError as exc:
             pos, msg = exc.pos, exc.msg
+            if pos >= len(s.rstrip()):  # Text endet, bevor das Objekt zu ist: fehlende Klammern am Ende ergänzen
+                closers = _missing_closers(s)
+                if closers is None:
+                    return None, fixes
+                s = s.rstrip().rstrip(",") + closers
+                fixes.append("fehlende Klammer am Ende ergänzt")
+                continue
             if msg == "Expecting ',' delimiter" and s[pos:pos + 1] in ('"', "{", "["):
                 s = s[:pos] + "," + s[pos:]  # zwei Werte ohne Komma dazwischen
                 fixes.append("fehlendes Komma ergänzt")

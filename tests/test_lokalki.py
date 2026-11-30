@@ -113,6 +113,22 @@ class LokalTests(unittest.TestCase):
         self.assertTrue((lokalki.MODELS / "_old" / "t.gguf").exists())  # nicht gelöscht
         self.assertIsNone(lokalki.rollen()["text"])
 
+    def test_rollenwechsel_aendert_modelle_je_aufgabe(self):
+        cat = {"stand": "1", "llama_cpp": {}, "modelle": [
+            {"id": "f1", "name": "Funk Eins", "rolle": "funktion", "datei": "f1.gguf"},
+            {"id": "f2", "name": "Funk Zwei", "rolle": "funktion", "datei": "f2.gguf"}]}
+        lokalki.KATALOG.write_text(json.dumps(cat), encoding="utf-8")
+        lokalki.MODELS.mkdir(parents=True)
+        (lokalki.MODELS / "f1.gguf").write_bytes(b"x")
+        (lokalki.MODELS / "f2.gguf").write_bytes(b"y")
+        lokalki.eintragen()
+        lokalki.aufgaben_zuordnen()
+        self.assertEqual(providers.load()["tasks"]["planer"][0]["model"], "Funk Eins")
+        lokalki.rolle_setzen("funktion", "f2")
+        tasks = providers.load()["tasks"]
+        self.assertEqual(tasks["planer"][0], {"provider": "p_lokal_funktion", "model": "Funk Zwei"})
+        self.assertEqual(providers.resolve_chain("planer")[0][1], "Funk Zwei")
+
     def test_eigener_freier_port_und_anbieter_adresse(self):
         import socket
         busy = socket.socket()
@@ -164,6 +180,43 @@ class LokalTests(unittest.TestCase):
             self.assertTrue(next(x for x in lokalki.katalog()["modelle"] if x["id"] == m["id"])["eigen"])
         finally:
             lokalki._hf_json = orig
+            lokalki.EIGENE = lokalki.DIR / "modelle.eigen.json"
+
+    def test_modellordner_neu_einlesen(self):
+        cat = {"stand": "1", "llama_cpp": {}, "modelle": [{"id": "k", "name": "Kat", "rolle": "funktion", "datei": "kat.gguf"}]}
+        lokalki.KATALOG.write_text(json.dumps(cat), encoding="utf-8")
+        lokalki.EIGENE = Path(self.tmp.name) / "llm" / "modelle.eigen.json"
+        lokalki.EIGENE.parent.mkdir(parents=True)
+        hf = {"id": "eigen-weg", "name": "Weg", "rolle": "text", "repo": "x/weg-GGUF", "datei": "Weg-Q4.gguf",
+              "groesse_gb": 4.4, "sha256": "a" * 64, "lizenz": "mit", "unzensiert": True}
+        lokalki.EIGENE.write_text(json.dumps({"stand": "1", "modelle": [hf]}), encoding="utf-8")
+        try:
+            for rel, size in (("Klein-Q4_K_M.gguf", 1_500_000_000), ("sub/Gross-abliterated-Q5.gguf", 5_000_000_000),
+                              ("x-mmproj.gguf", 10), ("_old/Alt.gguf", 10), (".versteckt/V.gguf", 10), ("Halb.gguf.teil", 10)):
+                path = lokalki.MODELS / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.truncate(size)
+            r = lokalki.ordner_einlesen()
+            neu = {m["datei"]: m for m in r["neu"]}
+            self.assertEqual(sorted(neu), ["Klein-Q4_K_M.gguf", "sub/Gross-abliterated-Q5.gguf"])
+            self.assertEqual(neu["Klein-Q4_K_M.gguf"]["rolle"], "funktion")       # bis 3,5 GB
+            self.assertEqual(neu["sub/Gross-abliterated-Q5.gguf"]["rolle"], "text")
+            self.assertTrue(neu["sub/Gross-abliterated-Q5.gguf"]["unzensiert"])
+            self.assertEqual([m["id"] for m in r["entfernt"]], ["eigen-weg"])        # Datei fehlt → aus der Liste …
+            ablage = json.loads((lokalki.EIGENE.parent / "_old" / "modelle.eigen.json").read_text(encoding="utf-8"))
+            self.assertEqual([m["id"] for m in ablage["modelle"]], ["eigen-weg"])    # … aber nicht gelöscht
+            ids = [m["id"] for m in lokalki.katalog()["modelle"]]
+            self.assertNotIn("eigen-weg", ids)
+            self.assertIn("k", ids)                                                  # mitgelieferter Katalog bleibt
+            self.assertEqual(lokalki.ordner_einlesen(), {"neu": [], "wiederhergestellt": [], "entfernt": []})
+            (lokalki.MODELS / "Weg-Q4.gguf").write_bytes(b"x")                       # Datei wieder da
+            r = lokalki.ordner_einlesen()
+            self.assertEqual([m["id"] for m in r["wiederhergestellt"]], ["eigen-weg"])
+            back = next(m for m in lokalki.katalog()["modelle"] if m["id"] == "eigen-weg")
+            self.assertEqual((back["repo"], back["sha256"], back["rolle"]), ("x/weg-GGUF", "a" * 64, "text"))
+            self.assertTrue(back["vorhanden"] if "vorhanden" in back else lokalki.vorhanden(back))
+        finally:
             lokalki.EIGENE = lokalki.DIR / "modelle.eigen.json"
 
     def test_zusatzprogramme_ohne_schluessel(self):

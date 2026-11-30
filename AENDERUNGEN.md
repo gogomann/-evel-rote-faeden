@@ -3,6 +3,26 @@
 Jede Version hat einen Abschnitt `## X.Y.Z – Kurztitel`. Nach einem Update zeigt Evel • Rote Fäden die Abschnitte
 seit der zuletzt genutzten Version als Hinweis an (auch nach manuellem ZIP-Entpacken).
 
+## 0.8.6 – Programm-Aufträge in den KI-Läufen, Modellordner neu einlesen
+- Fehler behoben: Fehlte in einer KI-Antwort am Ende die schließende Klammer, brach das Thema mit „kein gültiges JSON“ ab. Die JSON-Reparatur ergänzt fehlende Klammern am Ende jetzt selbst (nicht, wenn die Antwort mitten in einem Text abbricht).
+- Fehler behoben: Legte der Planer den neuen Strang unter „vorbereitung“ ohne Felder an, brach die Folge mit „Operation 3: keine Felder“ ab – auch nach Korrekturrunde. Jetzt ergänzt der Code Titel, Ebene, Status, Zeitpunkt und Genre aus dem Plan selbst (steht im Lauf unter „JSON automatisch repariert“). Die Fehlermeldung nennt außerdem Tabelle, Kurzname und Pflichtfelder, damit auch die Korrekturrunde weiß, was fehlt.
+- Neu: In jedem KI-Lauf steht unter „KI-Aufrufe“ jeder einzelne Aufruf als aufklappbare Zeile (Schritt, Modell, Uhrzeit, Dauer, Zeichen). Aufgeklappt zeigt er, was gesendet wurde und was zurückkam – jeweils einzeln auf- und zuklappbar und mit „Kopieren“:
+  - Gesendet: Adresse, Modell und Parameter (z. B. Temperatur, Token-Budget, JSON-Modus, Wiederholungsstrafe), dazu Rolle & Regeln und die Frage – vollständig, nicht gekürzt.
+  - Zurück: die Überlegung des Modells (bei Denk-Modellen), die Antwort – und bei einem Abbruch das, was bis dahin kam.
+  - Zeiten: bis zum ersten Zeichen (Prompt einlesen), Überlegung, Antwort schreiben, gesamt, dazu der Ende-Grund. Daran sieht man, wo ein Aufruf Minuten verbringt.
+  - Texte können Geheimnisse enthalten und sind deshalb nur ohne Spoilerschutz sichtbar; der Knopf „Spoilerschutz aus“ steht direkt dabei.
+  - Parameter, Zeiten und Überlegung werden ab dieser Version gespeichert (Datenbank-Version 22; ältere Aufrufe zeigen Nachrichten und Antwort).
+- Fehler behoben: Aufträge der lokalen KI (Programm einrichten, Modell laden, Modell starten) und von Libra-TTS liefen nur oben in der Leiste, tauchten unter „KI-Läufe“ aber nicht auf. Sie stehen jetzt dort im Abschnitt „Programm-Aufträge – Lokale KI, TTS-Server …“ mit Status, Fortschritt und Meldung (gilt für alle Welten; ein Klick führt zur Seite „Lokale KI“).
+- Fehler behoben: Beim Laden eines Modells stand der Auftrag immer auf 0 %. Jetzt zeigt er den echten Download-Fortschritt (z. B. „1,62 von 4,38 GB“).
+- Fehler behoben: Die Seite „Lokale KI“ baute sich während eines laufenden Auftrags alle 4 Sekunden komplett neu auf – Eingaben (z. B. Hugging-Face-Adresse, Testchat) gingen dabei verloren. Jetzt wird nur die Download-Zeile aktualisiert und die Seite einmal neu aufgebaut, wenn der Auftrag fertig ist.
+- Fehler behoben: „Starten“ unter Lokale KI → Rollen startete immer das zuletzt gespeicherte Modell der Rolle, nicht das gerade ausgewählte – ohne vorheriges „Rollen speichern“ lief also das alte Modell. Jetzt übernimmt „Starten“ die Auswahl (Modell und Kontext) und startet genau dieses Modell.
+- Fehler behoben: Nach einem Modellwechsel in einer Rolle stand unter „Modelle je Aufgabe“ weiter das alte Modell; Läufe, Prüfstand und Fehler-Lösungs-Speicher führten die Antworten damit unter dem falschen Namen. Jetzt wird das neue Modell der Rolle überall eingetragen.
+- Geändert: Unter Lokale KI → Rollen kann jedes geladene Modell jede Rolle übernehmen (z. B. ein Textmodell als Funktionsmodell). Die für die Rolle vorgesehenen Modelle stehen oben, die übrigen sind mit „vorgesehen als …“ markiert.
+- Neu: Knopf „Modellordner neu einlesen“ unter Einstellungen → Lokale KI → Modelle. Er gleicht die selbst hinzugefügten Modelle mit dem Inhalt von `zusatz/llm/models` ab – der Ordner gilt:
+  - Von Hand gelöschte oder verschobene Dateien verschwinden aus der Liste. Ihr Eintrag wird nicht gelöscht, sondern nach `zusatz/llm/_old/modelle.eigen.json` gelegt.
+  - Von Hand hineingelegte GGUF-Dateien erscheinen in der Liste. Lag ihr Eintrag in der Ablage, kommt er mit allen Angaben (Quelle, Prüfsumme, Rolle) zurück; sonst Rolle nach Größe (bis 3,5 GB Funktionsmodell, sonst Textmodell).
+  - Der mitgelieferte Katalog bleibt als Angebot zum Laden stehen. `models/_old`, halbe Downloads und Hilfsdateien (mmproj …) werden übergangen; ein Modell, das gerade lädt, bleibt in der Liste.
+
 ## 0.8.5 – Regie-Editor auch im einfachen Modus
 - Fehler behoben: Das Aufklapp-Dreieck „Regie ansehen & ändern“ (Sprechblasen je Absatz mit Person, Stil und Tempo) war nur im Experten-Modus zu sehen. Im Modus „🎛 Einfach“ fehlte es unter der Regie-Zeile ganz. Jetzt steht es immer da.
 

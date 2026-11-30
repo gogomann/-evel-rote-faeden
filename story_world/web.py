@@ -75,6 +75,13 @@ def _start_job(slug: str, art: str, ziel: str, fn) -> dict:
     return job
 
 
+def _job_set(job_id: int, **fields) -> None:
+    with JOBS_LOCK:
+        job = next((j for j in JOBS if j["id"] == job_id), None)
+        if job is not None:
+            job.update(fields)
+
+
 def _impulse_job(slug: str, impulse_id: int) -> dict:
     with worlds.open_world(slug) as conn:
         row = conn.execute("SELECT * FROM impulses WHERE id = ?", (impulse_id,)).fetchone()
@@ -487,12 +494,17 @@ def put_theme(req, body):
 @route("GET", "/api/jobs")
 def get_jobs(req, body):
     live = runs.live_by_job()
+    dl = lokalki.download_stand()
     with JOBS_LOCK:
         jobs = [dict(j) for j in JOBS]
     for job in jobs:
         state = live.get(job["id"])
         if state:
             job.update(progress=state["progress"], phase=state["phase"], run_id=state["run_id"])
+        if dl and job["status"] == "laeuft" and dl.get("auftrag") == job["id"] and dl.get("gesamt"):
+            gb = lambda n: f"{n / 1e9:.2f}".replace(".", ",")  # noqa: E731
+            job.update(progress=int(100 * dl["geladen"] / dl["gesamt"]),
+                       phase=f"{dl['datei']}: {gb(dl['geladen'])} von {gb(dl['gesamt'])} GB")
         if job["status"] == "laeuft" and job.get("serie"):  # Prüfstand/Vergleich: Gesamtschritt statt Teil-Lauf
             try:
                 step = ((quality.get_series(job["serie"]).get("ergebnis") or {}).get("schritt") or "")
@@ -802,9 +814,13 @@ def post_compare(req, body, slug, call_id):
 def get_call(req, body, slug, call_id):
     if not req.reveal:
         raise HTTPError(403, "Prompt und Antwort können Geheimnisse enthalten – nur mit Backstage sichtbar.")
+    voll = _query(req).get("voll") == "1"  # ganze Nachrichten statt Anfang und Ende
     with worlds.open_world(slug) as conn:
         call = runs.get_call(conn, int(call_id))
-    call["nachrichten"] = [runs.trim_message(m) for m in call.pop("messages", None) or []]
+    call["nachrichten"] = [runs.trim_message(m, head=10 ** 9) if voll else runs.trim_message(m)
+                           for m in call.pop("messages", None) or []]
+    if call.get("denken"):
+        call["denken"] = stimmen.redact(call["denken"])
     return call
 
 
@@ -1476,10 +1492,17 @@ def get_lokalki(req, body):
 
 def _lokal_job(title: str, target: str, fn) -> dict:
     def work(job_id):
+        lokalki.auftrag_binden(job_id)
         notes = []
-        result = fn(notes.append)
+
+        def echo(text):
+            notes.append(text)
+            _job_set(job_id, phase=str(text)[:200])
+        result = fn(echo)
         return result or (notes[-1] if notes else "fertig")
-    return _start_job(None, title, target, work)
+    job = _start_job(None, title, target, work)
+    job["bereich"] = "lokalki"
+    return job
 
 
 @route("POST", "/api/lokalki/programm")
@@ -1494,6 +1517,9 @@ def post_lokalki_program(req, body):
 @route("POST", r"/api/lokalki/modelle/(?P<mid>[a-z0-9._-]+)/laden")
 def post_lokalki_model(req, body, mid):
     m = lokalki.modell(mid)
+    if not m.get("repo") and not lokalki.vorhanden(m):
+        raise HTTPError(400, f"{m['name']} gibt es nur als lokale Datei – wieder nach zusatz/llm/models legen und "
+                             "„Modellordner neu einlesen“.")
 
     def fn(echo):
         lokalki.modell_laden(mid, echo)
@@ -1582,6 +1608,14 @@ def post_lokalki_tasks(req, body):
 def post_lokalki_catalog(req, body):
     lokalki.katalog_pruefen()
     return lokalki.status()
+
+
+@route("POST", "/api/lokalki/ordner")
+def post_lokalki_rescan(req, body):
+    result = lokalki.ordner_einlesen()
+    lokalki.eintragen()
+    kurz = lambda ms: [{"name": m["name"], "rolle": m["rolle"], "groesse_gb": m.get("groesse_gb")} for m in ms]  # noqa: E731
+    return {**{k: kurz(v) for k, v in result.items()}, "status": lokalki.status()}
 
 
 @route("PUT", "/api/settings/nur-lokal")

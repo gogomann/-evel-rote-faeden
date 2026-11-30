@@ -52,7 +52,8 @@ LOG_MAX = 5 * 1024 * 1024
 
 _LOCK = threading.RLock()
 _PROCS: dict = {}  # rolle -> Popen (nur von diesem Prozess gestartet)
-_DOWNLOAD: dict = {}  # laufender Download: {"datei", "geladen", "gesamt"}
+_DOWNLOAD: dict = {}  # laufender Download: {"datei", "geladen", "gesamt", "auftrag"}
+_AUFTRAG = threading.local()  # Auftrag (job_id) dieses Threads – Download-Fortschritt erscheint beim Auftrag
 _ATEXIT = False
 
 
@@ -208,6 +209,100 @@ def katalog_pruefen(timeout: int = 15) -> dict:
     return katalog()
 
 
+_UNZENSIERT = ("uncensored", "abliterated", "heretic", "decensored")
+
+
+def _eigene_ablage() -> Path:
+    """Ablage für Einträge, deren Datei nicht mehr im Modellordner liegt – nichts geht verloren."""
+    return EIGENE.parent / "_old" / EIGENE.name
+
+
+def _katalog_schreiben(path: Path, data: dict) -> None:
+    data["stand"] = time.strftime("%Y-%m-%d %H:%M")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def ordner_einlesen() -> dict:
+    """Modellordner zusatz/llm/models mit dem eigenen Katalog (modelle.eigen.json) abgleichen – der Ordner gilt:
+    - Eigene Einträge, deren Datei fehlt, wandern nach zusatz/llm/_old/modelle.eigen.json (nicht gelöscht).
+    - GGUF-Dateien ohne Eintrag werden aufgenommen; lag ihr Eintrag in der Ablage, kommt er mit allen Angaben
+      (Quelle, Prüfsumme, Rolle) zurück, sonst neu: Rolle nach Größe (bis 3,5 GB Funktionsmodell, sonst Textmodell).
+    Der mitgelieferte Katalog bleibt unverändert (das ist das Angebot zum Laden). models/_old, versteckte Ordner,
+    halbe Downloads (.teil) und Hilfsdateien (mmproj …) zählen nicht; ein Modell, das gerade lädt, bleibt stehen."""
+    import re
+    out = {"neu": [], "wiederhergestellt": [], "entfernt": []}
+    with _LOCK:
+        data = _read_catalog(EIGENE) or {"stand": "", "modelle": []}
+        ablage = _read_catalog(_eigene_ablage()) or {"stand": "", "modelle": []}
+        loading = (_DOWNLOAD.get("datei") or "") if _DOWNLOAD else ""
+
+        # 1. Einträge ohne Datei in die Ablage
+        keep = []
+        for m in data["modelle"]:
+            path = MODELS / str(m.get("datei") or "")
+            busy = m.get("name") == loading or path.with_name(path.name + ".teil").exists()
+            if m.get("datei") and (path.is_file() or busy):
+                keep.append(m)
+                continue
+            ablage["modelle"] = [x for x in ablage["modelle"] if x.get("id") != m.get("id")]
+            ablage["modelle"].append(dict(m, entfernt_am=time.strftime("%Y-%m-%d %H:%M")))
+            out["entfernt"].append(m)
+        data["modelle"] = keep
+
+        # 2. Dateien ohne Eintrag aufnehmen (zuerst aus der Ablage)
+        own = _read_catalog(KATALOG) or {"modelle": []}
+        remote = _read_catalog(STATE_DIR / "modelle.json") or {"modelle": []}
+        fixed = own["modelle"] + remote["modelle"]
+        known_files = {m.get("datei") for m in fixed + keep}
+        known_ids = {m.get("id") for m in fixed + keep}
+        if MODELS.is_dir():
+            for path in sorted(MODELS.rglob("*.gguf")):
+                rel = path.relative_to(MODELS).as_posix()
+                low = rel.lower()
+                if (rel in known_files or rel.split("/")[0] == "_old" or any(p.startswith(".") for p in rel.split("/"))
+                        or any(k in low for k in _SKIP) or "-of-0" in low or not path.is_file()):
+                    continue
+                size = round(path.stat().st_size / 1e9, 2)
+                old = next((x for x in reversed(ablage["modelle"])
+                            if Path(str(x.get("datei") or "")).name == path.name and x.get("id") not in known_ids), None)
+                if old is not None:
+                    ablage["modelle"] = [x for x in ablage["modelle"] if x is not old]
+                    entry = {k: v for k, v in old.items() if k != "entfernt_am"}
+                    entry.update(datei=rel, groesse_gb=size)
+                    out["wiederhergestellt"].append(entry)
+                else:
+                    base = "eigen-" + re.sub(r"[^a-z0-9._-]+", "-", path.stem.lower()).strip("-")[:80]
+                    mid, n = base, 2
+                    while mid in known_ids:
+                        mid, n = f"{base[:76]}-{n}", n + 1
+                    entry = {"id": mid, "name": path.stem, "rolle": "funktion" if size <= 3.5 else "text", "repo": "",
+                             "datei": rel, "groesse_gb": size, "sha256": None, "lizenz": "",
+                             "unzensiert": any(k in low for k in _UNZENSIERT), "denken": False, "kontext": 16384,
+                             "ram_gb": 8 if size <= 3.5 else 16, "status": "verfuegbar", "quelle": "ordner",
+                             "info": f"Aus dem Modellordner übernommen am {time.strftime('%d.%m.%Y')}"}
+                    out["neu"].append(entry)
+                data["modelle"].append(entry)
+                known_ids.add(entry["id"])
+                known_files.add(rel)
+
+        if out["entfernt"] or out["neu"] or out["wiederhergestellt"]:
+            _katalog_schreiben(EIGENE, data)
+        if out["entfernt"] or out["wiederhergestellt"]:
+            _katalog_schreiben(_eigene_ablage(), ablage)
+
+    # Rollen, die auf ein entferntes Modell zeigten, freigeben (wie beim Beiseitelegen)
+    gone = {m.get("id") for m in out["entfernt"]}
+    if gone:
+        for mid in gone:
+            stoppen_wenn(mid)
+        zuordnung = _load().get("rollen") or {}
+        _save(rollen={r: x for r, x in zuordnung.items() if x not in gone})
+    return out
+
+
 def modell(mid: str) -> dict:
     found = next((m for m in katalog()["modelle"] if m.get("id") == mid), None)
     if found is None:
@@ -264,6 +359,15 @@ def programm_version() -> str:
     return _load().get("build") or ""
 
 
+def auftrag_binden(job_id: int | None) -> None:
+    """Dieser Thread arbeitet für den Auftrag job_id – sein Download-Fortschritt wird dem Auftrag zugeordnet."""
+    _AUFTRAG.id = job_id
+
+
+def download_stand() -> dict | None:
+    return dict(_DOWNLOAD) or None
+
+
 # ---------------------------------------------------------------- Herunterladen
 
 def _download(url: str, target: Path, sha256: str | None = None, label: str = "", progress=None) -> Path:
@@ -272,7 +376,7 @@ def _download(url: str, target: Path, sha256: str | None = None, label: str = ""
     partial = target.with_name(target.name + ".teil")
     digest = hashlib.sha256()
     request = urllib.request.Request(url, headers={"User-Agent": "EvelRoteFaeden (Lokale KI)"})
-    _DOWNLOAD.update({"datei": label or target.name, "geladen": 0, "gesamt": 0})
+    _DOWNLOAD.update({"datei": label or target.name, "geladen": 0, "gesamt": 0, "auftrag": getattr(_AUFTRAG, "id", None)})
     try:
         with urllib.request.urlopen(request, timeout=60) as resp, open(partial, "wb") as out:
             total = int(resp.headers.get("Content-Length") or 0)
@@ -677,6 +781,10 @@ def eintragen() -> list:
                 cfg["providers"].append(entry)
             else:
                 entry.update(fields)
+            for chain in (cfg.get("tasks") or {}).values():  # „Modelle je Aufgabe“: neues Modell der Rolle eintragen
+                for step in chain:
+                    if step.get("provider") == entry["id"]:
+                        step["model"] = fields["models"][0]
             out.append(entry["id"])
         if out:
             providers.save(cfg)
